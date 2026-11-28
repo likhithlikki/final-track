@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Phone Activity</title>
+<meta name="theme-color" content="#f5f6f8">
+<script>try{const t=localStorage.getItem("at_theme"),v=t==="light"||t==="dark"?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");document.documentElement.dataset.theme=v;document.querySelector('meta[name="theme-color"]').content=v==="dark"?"#10141b":"#f5f6f8"}catch(e){document.documentElement.dataset.theme=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"}</script>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Phone Activity">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<section id="login">
+  <div class="loginbox">
+    <img src="icons/icon-192.png" alt="" width="72" height="72">
+    <h1>Phone activity</h1>
+    <p class="hint">Sign in with Google. Then tap <b>Add phone</b> and scan the QR code shown in the phone app. No URLs or keys to type.</p>
+    <button id="signin" class="primary">Sign in with Google</button>
+    <p id="loginmsg" class="msg"></p>
+  </div>
+</section>
+
+<div id="app" hidden>
+<header>
+  <div class="top">
+    <h1>Phone activity</h1>
+    <div class="controls">
+      <select id="device" aria-label="Phone"></select>
+      <div class="seg" id="range" role="group" aria-label="Date range">
+        <button data-d="1">Today</button>
+        <button data-d="7" class="on">7 days</button>
+        <button data-d="30">30 days</button>
+      </div>
+      <label class="sw" title="While this page is open, ask the phone to send data every 15 seconds"><input type="checkbox" id="auto" checked><span class="knob"></span><span>Live</span></label>
+      <label class="power-mode-control" title="Power collection policy for the selected phone">Power mode <select id="power-mode" aria-label="Phone power mode"><option value="normal">Normal</option><option value="saver">Battery Saver</option><option value="ultra">Ultra Saver</option></select></label>
+      <button id="bell" title="Live notifications" aria-label="Live notifications">🔔<span id="bellbadge" class="bellbadge" hidden>0</span></button>
+      <button id="refresh">Refresh</button>
+      <button id="addphone" class="primary">Add phone (QR)</button>
+      <button id="pairpinbutton">Pair with PIN</button>
+      <button id="install" hidden>Install app</button>
+      <button id="health-dot" class="health-dot" title="Data health: open Settings" aria-label="Open data health">●</button>
+      <div class="account-wrap">
+        <button id="account-chip" class="account-chip" aria-haspopup="menu" aria-expanded="false"><span id="who"></span><span aria-hidden="true">⌄</span></button>
+        <div id="account-menu" class="account-menu" role="menu" hidden>
+          <div class="menu-email" id="menu-email"></div>
+          <button id="menu-theme" role="menuitem">Switch to dark theme</button>
+          <button id="menu-settings" role="menuitem">Settings</button>
+          <button id="menu-logout" role="menuitem">Logout</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="status-strip" class="status-strip" aria-live="polite"><span class="status-dot"></span><span>No phone selected</span></div>
+  <p id="power-mode-meta" class="power-mode-meta" aria-live="polite"></p>
+  <nav id="tabs">
+    <button data-t="overview" class="on">Overview</button>
+    <button data-t="apps">App usage</button>
+    <button data-t="screen">Screen time</button>
+    <button data-t="device">Device</button>
+    <button data-t="calendar">Calendar</button>
+    <button data-t="notifications">Notifications</button>
+    <button data-t="insights">Insights</button>
+    <button data-t="remote">Remote control</button>
+    <button data-t="location">Location</button>
+    <button data-t="activity">Activity</button>
+    <button data-t="photos">Photos</button>
+    <button data-t="phones">Phones &amp; alerts</button>
+  </nav>
+</header>
+
+<main>
+  <div class="custom-range" aria-label="Custom date range">
+    <label>From <input type="date" id="range-from"></label>
+    <label>To <input type="date" id="range-to"></label>
+    <button id="apply-range">Apply range</button>
+  </div>
+  <p id="msg" class="msg" role="status"></p>
+  <div id="banner"></div>
+  <div id="view"></div>
+</main>
+<nav id="mobile-tabs" class="mobile-tabs" aria-label="Dashboard tabs" hidden>
+  <button data-t="overview" class="on"><span>⌂</span><small>Home</small></button>
+  <button data-t="apps"><span>▦</span><small>Apps</small></button>
+  <button data-t="screen"><span>◷</span><small>Screen</small></button>
+  <button data-t="device"><span>▣</span><small>Device</small></button>
+  <button id="mobile-more-button" aria-expanded="false"><span>•••</span><small>More</small></button>
+  <div id="mobile-more" class="mobile-more" hidden role="menu"></div>
+</nav>
+<div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+<aside id="drawer" hidden aria-label="Live notifications">
+  <div class="drawerhead"><h3>Live notifications</h3><button id="drawerclose" aria-label="Close">✕</button></div>
+  <div id="drawerlist"></div>
+</aside>
+</div>
+
+<dialog id="logout-dialog" class="confirm-dialog">
+  <h2>Log out?</h2>
+  <p class="hint">You will need to sign in again to view your phone data.</p>
+  <div class="row"><button id="logout-cancel">Cancel</button><button id="logout-confirm" class="danger">Log out</button></div>
+</dialog>
+
+<dialog id="pairpin-dialog">
+  <h2>Pair with PIN</h2>
+  <p class="hint">On the phone, open “Pair with website” and enter the four-digit PIN shown there. The code expires after three minutes and can be used once.</p>
+  <label for="paircode">4-digit pairing PIN</label>
+  <input id="paircode" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="one-time-code" aria-label="Four-digit pairing PIN">
+  <p id="pairpinmsg" class="msg" role="status"></p>
+  <div class="row"><button id="pairpincancel">Cancel</button><button id="pairpinsubmit" class="primary">Pair phone</button></div>
+</dialog>
+
+<dialog id="photos-pin-dialog" class="confirm-dialog">
+  <h2>Confirm view PIN</h2>
+  <p class="hint">Enter the existing view PIN again before opening this phone’s temporary photo gallery.</p>
+  <label for="photos-pin">View PIN</label>
+  <input id="photos-pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" autocomplete="off" aria-label="View PIN">
+  <p id="photos-pin-msg" class="msg" role="status"></p>
+  <div class="row"><button id="photos-pin-cancel">Cancel</button><button id="photos-pin-submit" class="primary">Verify and open Photos</button></div>
+</dialog>
+
+<dialog id="scan">
+  <h2>Add a phone</h2>
+  <p class="hint">In the phone app tap <b>Pair with website (QR)</b>, then point this camera at the code.</p>
+  <div class="vwrap"><video id="vid" playsinline muted></video><div class="reticle"></div></div>
+  <p id="scanmsg" class="statline"></p>
+  <label class="filebtn">Or choose a photo of the QR code <input id="qrfile" type="file" accept="image/*"></label>
+  <canvas id="qrcanvas" hidden></canvas>
+  <div class="row"><button id="scancancel">Close</button></div>
+</dialog>
+
+
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
