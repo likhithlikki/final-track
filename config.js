@@ -9,7 +9,9 @@ export const FIREBASE_CONFIG = {
   appId: '1:1049850643013:web:d1e73074ea5566023b192c',
   measurementId: 'G-RRYWYK4M6D'
 };
+
 // The Apps Script web app URL (ends in /exec). Public, but every call also needs your Google sign-in token.
 export const BACKEND_URL = 'https://script.google.com/macros/s/AKfycbwNKGX2VW_SsKjYVJFcjIL989L_iNgAyZoKUVu3q8CQzm2V5a73p0e-pzfpqgENZ3W5fA/exec';
+
 // Bump together with SCHEMA_VERSION in apps-script/Code.gs when the data layout changes.
 export const SCHEMA = 10;
