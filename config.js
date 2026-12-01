@@ -10,4 +10,4 @@ export const FIREBASE_CONFIG = {
 
 export const BACKEND_URL = 'https://script.google.com/macros/s/AKfycbwNKGX2VW_SsKjYVJFcjIL989L_iNgAyZoKUVu3q8CQzm2V5a73p0e-pzfpqgENZ3W5fA/exec';
 
-export const SCHEMA = 10;
+export const SCHEMA = 11;

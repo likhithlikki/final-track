@@ -18,7 +18,7 @@
   <div class="loginbox">
     <img src="icons/icon-192.png" alt="" width="72" height="72">
     <h1>Phone activity</h1>
-    <p class="hint">Sign in with Google. Then tap <b>Add phone</b> and scan the QR code shown in the phone app. No URLs or keys to type.</p>
+    <p class="hint">Sign in with Google. Registered owners automatically see every device. Other Google accounts can scan a phone invitation or pair with its PIN.</p>
     <button id="signin" class="primary">Sign in with Google</button>
     <p id="loginmsg" class="msg"></p>
   </div>
@@ -39,8 +39,7 @@
       <label class="power-mode-control" title="Power collection policy for the selected phone">Power mode <select id="power-mode" aria-label="Phone power mode"><option value="normal">Normal</option><option value="saver">Battery Saver</option><option value="ultra">Ultra Saver</option></select></label>
       <button id="bell" title="Live notifications" aria-label="Live notifications">🔔<span id="bellbadge" class="bellbadge" hidden>0</span></button>
       <button id="refresh">Refresh</button>
-      <button id="addphone" class="primary">Add phone (QR)</button>
-      <button id="pairpinbutton">Pair with PIN</button>
+      <div id="pairing-actions" class="actions"><button id="addphone" class="primary">Add phone (QR)</button><button id="pairpinbutton">Pair with PIN</button></div>
       <button id="install" hidden>Install app</button>
       <button id="health-dot" class="health-dot" title="Data health: open Settings" aria-label="Open data health">●</button>
       <div class="account-wrap">
@@ -106,7 +105,7 @@
 
 <dialog id="pairpin-dialog">
   <h2>Pair with PIN</h2>
-  <p class="hint">On the phone, open “Pair with website” and enter the four-digit PIN shown there. The code expires after three minutes and can be used once.</p>
+  <p class="hint">On the phone, open “Grant temporary access (QR / PIN)” and enter the four-digit PIN shown there. The code expires after three minutes and can be used once.</p>
   <label for="paircode">4-digit pairing PIN</label>
   <input id="paircode" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="one-time-code" aria-label="Four-digit pairing PIN">
   <p id="pairpinmsg" class="msg" role="status"></p>
@@ -124,7 +123,7 @@
 
 <dialog id="scan">
   <h2>Add a phone</h2>
-  <p class="hint">In the phone app tap <b>Pair with website (QR)</b>, then point this camera at the code.</p>
+  <p class="hint">In the phone app tap <b>Grant temporary access (QR / PIN)</b>, then point this camera at the code.</p>
   <div class="vwrap"><video id="vid" playsinline muted></video><div class="reticle"></div></div>
   <p id="scanmsg" class="statline"></p>
   <label class="filebtn">Or choose a photo of the QR code <input id="qrfile" type="file" accept="image/*"></label>

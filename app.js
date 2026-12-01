@@ -10,6 +10,7 @@ const CATS = ['All', 'Birthdays', 'Holidays', 'Festivals', 'Meetings', 'Reminder
 
 /* ---------- state ---------- */
 let fbApp = null, auth = null, db = null, user = null;
+let registeredOwner = false, maxSharedUsers = 5;
 let devices = {};            // deviceId -> device document (live)
 let sel = 'all';             // 'all' or a deviceId
 let store = {};              // deviceId -> { usage, screen, hourly, samples, rollup, hourlyDays }
@@ -27,6 +28,110 @@ let liveNotes = {}, unsubs = [], deviceUnsubs = {}, auditUnsub = null;
 // Temporary photo relay state. No thumbnails or full images are persisted in browser storage.
 let photosAuthorized = false, photosPendingOpen = false, photosDeviceId = '', photoItems = new Map(), photoBatchUnsubs = [];
 let photoDocPaths = new Set(), photoBatchRefs = [], photoFullUnsub = null, photoFullPath = '', photoCursor = null, photoBusy = false;
+
+/* ---------- unified feature error handling ---------- */
+const AT_DIAGNOSTICS_KEY = 'at_error_diagnostics_v1';
+const atListenerWrappers = new WeakMap();
+const atErrorDedupe = new Map();
+function errorDescription(error) {
+  const top = error || new Error('Unknown failure');
+  let root = top, depth = 0;
+  while (root && root.cause && depth++ < 5) root = root.cause;
+  return {
+    name: String(top.name || 'Error'), code: String(top.code || ''),
+    message: String(top.message || top || 'Unknown failure'),
+    cause: String((root && root.message) || top.message || top || 'Unknown failure'),
+    stack: String(top.stack || '').slice(0, 6000)
+  };
+}
+function readDiagnostics() {
+  try { const rows = JSON.parse(localStorage.getItem(AT_DIAGNOSTICS_KEY) || '[]'); return Array.isArray(rows) ? rows : []; }
+  catch (_) { return []; }
+}
+function reportFailure(feature, error, options = {}) {
+  const detail = errorDescription(error);
+  const record = {
+    id: 'WEB-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 0xFFFFFF).toString(36),
+    layer: 'website', feature: String(feature || 'unknown'), at: new Date().toISOString(),
+    error: detail.name, code: detail.code, message: detail.message.slice(0, 700),
+    cause: detail.cause.slice(0, 700), stack: detail.stack
+  };
+  try {
+    const rows = readDiagnostics(); rows.unshift(record);
+    localStorage.setItem(AT_DIAGNOSTICS_KEY, JSON.stringify(rows.slice(0, 40)));
+  } catch (storageError) { console.warn('[ActivityTracker] Could not persist diagnostics:', storageError); }
+  window.__ACTIVITY_TRACKER_LAST_FAILURE__ = record;
+  console.error('[ActivityTracker failure]', record, error);
+  const signature = record.feature + '|' + record.error + '|' + record.message;
+  const last = atErrorDedupe.get(signature) || 0;
+  if (options.notify !== false && Date.now() - last > 30000) {
+    atErrorDedupe.set(signature, Date.now());
+    try { toast(`${record.feature} failed: ${record.message}${record.cause !== record.message ? ' — cause: ' + record.cause : ''}`, 'error'); }
+    catch (toastError) { console.warn('[ActivityTracker] Could not display failure toast:', toastError); }
+  }
+  return { ok: false, error: record };
+}
+function atCaptureListener(target, type, listener, capture) {
+  let targetMap = atListenerWrappers.get(target);
+  if (!targetMap) { targetMap = new Map(); atListenerWrappers.set(target, targetMap); }
+  const key = String(type) + '|' + String(!!capture);
+  let listenerMap = targetMap.get(key);
+  if (!listenerMap) { listenerMap = new WeakMap(); targetMap.set(key, listenerMap); }
+  let wrapped = listenerMap.get(listener);
+  if (!wrapped) {
+    const feature = `event:${type}:${target.id || target.nodeName || (target === window ? 'window' : 'document')}`;
+    wrapped = function (event) {
+      try {
+        const result = typeof listener === 'function' ? listener.call(this, event) : listener.handleEvent.call(listener, event);
+        if (result && typeof result.then === 'function') result.catch(error => reportFailure(feature, error));
+        return result;
+      } catch (error) { reportFailure(feature, error); return undefined; }
+    };
+    listenerMap.set(listener, wrapped);
+  }
+  return wrapped;
+}
+// Guard app-owned DOM events. Keep native listener identity/removal semantics intact.
+(function installEventGuards() {
+  const proto = EventTarget.prototype;
+  const nativeAdd = proto.addEventListener, nativeRemove = proto.removeEventListener;
+  proto.addEventListener = function (type, listener, options) {
+    const appTarget = this === window || this === document || (typeof Element !== 'undefined' && this instanceof Element);
+    if (!appTarget || !listener) return nativeAdd.call(this, type, listener, options);
+    const capture = typeof options === 'boolean' ? options : !!(options && options.capture);
+    return nativeAdd.call(this, type, atCaptureListener(this, type, listener, capture), options);
+  };
+  proto.removeEventListener = function (type, listener, options) {
+    const appTarget = this === window || this === document || (typeof Element !== 'undefined' && this instanceof Element);
+    if (!appTarget || !listener) return nativeRemove.call(this, type, listener, options);
+    const capture = typeof options === 'boolean' ? options : !!(options && options.capture);
+    const targetMap = atListenerWrappers.get(this);
+    const listenerMap = targetMap && targetMap.get(String(type) + '|' + String(!!capture));
+    return nativeRemove.call(this, type, listenerMap && listenerMap.get(listener) || listener, options);
+  };
+  window.onerror = (message, source, line, column, error) => {
+    reportFailure('window.onerror', error || new Error(`${message} at ${source || 'unknown'}:${line || 0}:${column || 0}`));
+    return true;
+  };
+  window.onunhandledrejection = event => {
+    reportFailure('unhandled promise rejection', event.reason || new Error('Promise rejected without a reason'));
+    event.preventDefault();
+  };
+})();
+function diagnosticsPanelHtml() {
+  const rows = readDiagnostics();
+  const latest = rows.slice(0, 5).map(r => `<li><strong>${esc(r.feature)}</strong> · ${esc(r.message)}<small>${esc(r.at)}${r.cause && r.cause !== r.message ? ' · cause: ' + esc(r.cause) : ''}</small></li>`).join('');
+  return panel(`<div class="settings-section"><h3>Function diagnostics</h3><p class="hint">Failures are captured with the feature, exception, root cause and stack trace. Export this log when reporting a bug.</p><p>${rows.length ? rows.length + ' recent browser failure(s) stored on this device.' : 'No browser failures have been recorded.'}</p><ul class="diagnostic-list">${latest || '<li>No errors recorded.</li>'}</ul><div class="actions"><button id="diag-export">Export diagnostics</button><button id="diag-clear">Clear diagnostics</button></div></div>`);
+}
+function bindDiagnosticsPanel() {
+  const exportButton = $('#diag-export'), clearButton = $('#diag-clear');
+  if (exportButton) exportButton.onclick = () => {
+    const blob = new Blob([JSON.stringify(readDiagnostics(), null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob), a = document.createElement('a');
+    a.href = url; a.download = 'activity-tracker-diagnostics.json'; a.click(); URL.revokeObjectURL(url);
+  };
+  if (clearButton) clearButton.onclick = () => { try { localStorage.removeItem(AT_DIAGNOSTICS_KEY); } catch (e) { reportFailure('clear diagnostics', e); } settingsView(); };
+}
 
 /* ---------- helpers ---------- */
 const z2 = n => String(n).padStart(2, '0');
@@ -69,24 +174,27 @@ async function api(action, payload = {}) {
   // A stale Firebase session is refreshed and retried once. If it still fails, hide all data and return to login.
   if (!result.j.ok && result.j.error === 'unauthorized') result = await send(true);
   if (!result.j.ok) {
+    const serverFailure = result.j.failure || null;
     const error = result.j.error || 'request failed';
     if (error === 'unauthorized') {
       stopAll(); showLogin('Your Google sign-in session expired. Sign in again to continue.');
-      try { await signOut(auth); } catch (_) { }
+      try { await signOut(auth); } catch (error) { reportFailure('signOut', error, { notify: false }); }
       throw new Error('Sign-in required.');
     }
     if (error === 'not_allowlisted') {
       stopAll(); showLogin('This Google account is not in the owner allowlist configured in Apps Script.');
       throw new Error('Google account is not authorized for this dashboard.');
     }
-    throw new Error(error);
+    const detail = serverFailure ? `${serverFailure.function || action}: ${serverFailure.message || error}${serverFailure.cause && serverFailure.cause !== serverFailure.message ? ' (cause: ' + serverFailure.cause + ')' : ''}${serverFailure.traceId ? ' [trace ' + serverFailure.traceId + ']' : ''}` : error;
+    const failure = new Error(detail); failure.code = serverFailure && serverFailure.code; failure.serverFailure = serverFailure;
+    throw failure;
   }
   return result.j;
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const store_ = {
-  get: k => { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } },
-  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} }
+  get: k => { try { return localStorage.getItem(k) || ''; } catch (e) { reportFailure('localStorage.get', e, { notify: false }); return ''; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { reportFailure('localStorage.set', e, { notify: false }); } }
 };
 const ago = t => { if (!t) return 'never'; const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : m < 2880 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' d ago'; };
 const devName = id => (devices[id] && devices[id].name) || 'Phone';
@@ -233,7 +341,7 @@ async function loadCal() {
       const s = await getDocs(collection(db, 'devices', id, 'calendar'));
       s.forEach(d => { const e = d.data(), k = [e.title, e.date, e.startTime, e.endTime, e.calendar].join('|'); if (!seen.has(k)) { seen.add(k); cal.push({ ...e, deviceId: id }); } });
     }
-  } catch (e) { msg('Could not load calendar: ' + e.message); cal = cal || []; }
+  } catch (e) { reportFailure('loadCal', e, { notify: false }); msg('Could not load calendar: ' + e.message); cal = cal || []; }
 }
 function calView() {
   if (!cal) { setView('<div class="cards"><div class="skeleton"></div><div class="skeleton"></div></div>' + panel('<div class="skeleton"></div>')); loadCal().then(() => { if (tab === 'calendar') render(); }); return; }
@@ -294,7 +402,7 @@ async function loadNotes() {
       s.forEach(d => out.push({ ...d.data(), deviceId: id }));
     }
     notes = out; notesAt = Date.now();
-  } catch (e) { msg('Could not load notifications: ' + e.message); notes = notes || []; }
+  } catch (e) { reportFailure('loadNotes', e, { notify: false }); msg('Could not load notifications: ' + e.message); notes = notes || []; }
 }
 function shiftDay(s, k) { const [y, m, d] = String(s).split('-').map(Number); return new Date(Date.UTC(y, m - 1, d + k)).toISOString().slice(0, 10); }
 function notesView() {
@@ -428,7 +536,9 @@ function insightsView() {
 }
 
 
-const noPhones = () => panel('<h3>No phones yet</h3><p class="hint">Open the Android app, tap <b>Pair with website (QR)</b>, then tap <b>Add phone</b> above and scan the code.</p>');
+const noPhones = () => registeredOwner
+  ? panel('<h3>No devices yet</h3><p class="hint">Registered owners automatically see every device. Open Activity Tracker on an Android phone once so it can register its device record.</p>')
+  : panel('<h3>No shared phones yet</h3><p class="hint">Open the Android app, tap <b>Grant temporary access (QR / PIN)</b>, then scan its QR code above or choose <b>Pair with PIN</b>.</p>');
 
 function renderBanner() {
   const el = $('#banner'); if (!el) return;
@@ -605,7 +715,7 @@ async function sendCmd(type, params, label, btn) {
   cstat(`Running “${label}”…`, 'run');
   let r;
   try { r = await api('command', { deviceId: ctl, type, params: params || {} }); }
-  catch (e) { cstat(`${label}: ${e.message}`, 'bad'); if (btn) btn.disabled = false; return null; }
+  catch (e) { reportFailure('sendCmd:' + type, e, { notify: false }); cstat(`${label}: ${e.message}`, 'bad'); if (btn) btn.disabled = false; return null; }
   cstat(r.pushed ? `Waiting for the phone to confirm ${label.toLowerCase()}…` : `Queued for the phone's next sync; waiting for ${label.toLowerCase()}…`, 'run');
   toast(r.pushed ? `${label}: command sent.` : `${label}: queued for the phone's next sync.`, 'success');
   const id = ctl;
@@ -651,12 +761,12 @@ async function cleanupFullPhoto() {
   const wrap = $('#photos-full'); if (wrap) wrap.hidden = true;
   const img = $('#photos-full-image'); if (img) img.removeAttribute('src');
   if (path && db) {
-    try { await deleteDoc(doc(db, ...path.split('/'))); } catch (_) { /* expiry cleanup is the safety net */ }
+    try { await deleteDoc(doc(db, ...path.split('/'))); } catch (error) { reportFailure('cleanupPhotoRelay', error, { notify: false }); /* expiry cleanup is the safety net */ }
     photoDocPaths.delete(path);
   }
 }
 async function cleanupPhotos() {
-  photoBatchUnsubs.forEach(stop => { try { stop(); } catch (_) {} }); photoBatchUnsubs = [];
+  photoBatchUnsubs.forEach(stop => { try { stop(); } catch (error) { reportFailure('unsubscribePhotoBatch', error, { notify: false }); } }); photoBatchUnsubs = [];
   await cleanupFullPhoto();
   const paths = new Set(photoDocPaths); photoDocPaths.clear();
   const batches = photoBatchRefs.slice(); photoBatchRefs = [];
@@ -667,10 +777,10 @@ async function cleanupPhotos() {
         const q = query(collection(db, 'devices', deviceId, 'photo_previews'),
           where('batchId', '==', batchId), where('expiresAt', '>', Timestamp.fromMillis(Date.now() + 30000)));
         const snap = await getDocs(q); snap.docs.forEach(d => paths.add(`devices/${deviceId}/photo_previews/${d.id}`));
-      } catch (_) { /* page-close/permission/network failures are covered by expiry cleanup */ }
+      } catch (error) { reportFailure('cleanupFullPhoto', error, { notify: false }); /* page-close/permission/network failures are covered by expiry cleanup */ }
     }));
     await Promise.all([...paths].map(async path => {
-      try { await deleteDoc(doc(db, ...path.split('/'))); } catch (_) { /* Firestore TTL and Apps Script cleanup remain enabled */ }
+      try { await deleteDoc(doc(db, ...path.split('/'))); } catch (error) { reportFailure('cleanupPhoto', error, { notify: false }); /* Firestore TTL and Apps Script cleanup remain enabled */ }
     }));
   }
   photoItems.clear(); photoCursor = null; photoBusy = false;
@@ -766,7 +876,7 @@ async function verifyPhotosPin() {
     await api('verifyViewPin', { deviceId: id, pin });
     photosAuthorized = true; photosDeviceId = id; photosPendingOpen = false;
     $('#photos-pin-dialog').close(); openTab('photos');
-  } catch (e) { $('#photos-pin-msg').textContent = e.message || 'Unable to verify the view PIN.'; }
+  } catch (e) { reportFailure('verifyPhotosPin', e, { notify: false }); $('#photos-pin-msg').textContent = e.message || 'Unable to verify the view PIN.'; }
   finally { button.disabled = false; }
 }
 
@@ -819,51 +929,70 @@ function remoteView() {
 /* ---------- phones & alerts ---------- */
 async function phonesView() {
   const ids = Object.keys(devices);
-  const cards = ids.map(id => {
+  const cards = (await Promise.all(ids.map(async id => {
     const d = devices[id], st = devStatus(d), a = Object.assign({ lowBattery: 15, offlineMin: 120, leftBehindMinutes: 120 }, d.alerts || {});
+    let accessPanel = '';
+    if (registeredOwner) {
+      let shareRows = [];
+      try {
+        const shareSnap = await getDocs(collection(db, 'devices', id, 'shares'));
+        shareRows = shareSnap.docs.map(x => ({ uid: x.id, ...x.data() }));
+      } catch (e) { reportFailure('loadSharedAccess:' + id, e, { notify: false }); console.warn('Could not load shared access for', id, e); }
+      const rows = shareRows.length ? shareRows.map(x => `<div class="nbar share-row"><div><b>${esc(x.email || 'Google account')}</b><div class="hint">${esc(String(x.method || ''))} · ${x.pairedAt ? esc(new Date(Number(x.pairedAt)).toLocaleString()) : 'date unavailable'}</div></div><button class="danger" data-share-remove-device="${esc(id)}" data-share-remove-uid="${esc(x.uid)}">Remove access</button></div>`).join('') : '<p class="empty">No shared users have access to this device.</p>';
+      accessPanel = panel(`<h4>Shared access</h4><p class="hint">${shareRows.length} of ${maxSharedUsers} slots used</p>${rows}`);
+    }
     return panel(`<h3><span class="dot dot-${st.k}"></span> ${esc(d.name)} <span class="hint">${esc(d.model || '')}</span></h3>` +
-      `<p class="hint">${esc(st.t)} · app ${esc(d.appVersion || '?')} · data schema v${esc(d.schemaVersion ?? '?')}${d.pairedAt ? ' · paired ' + new Date(d.pairedAt).toLocaleDateString() : ''}</p>` +
+      `<p class="hint">${esc(st.t)} · app ${esc(d.appVersion || '?')} · data schema v${esc(d.schemaVersion ?? '?')}${d.pairedAt ? ' · originally paired ' + new Date(d.pairedAt).toLocaleDateString() : ''}</p>` +
       `<div class="nbar"><input type="text" data-name="${id}" value="${esc(d.name)}" maxlength="40" aria-label="Phone name"><button data-savename="${id}">Rename</button></div>` +
       `<div class="nbar"><label class="inl">E-mail me when battery ≤ <input type="number" min="0" max="90" data-low="${id}" value="${a.lowBattery}"> % (0 = off)</label>` +
       `<label class="inl">…or no data for <input type="number" min="0" max="1440" data-off="${id}" value="${a.offlineMin}"> min (0 = off)</label>` +
       `<label class="inl">Stationary outside zones for <input type="number" min="1" data-left="${id}" value="${a.leftBehindMinutes || 120}"> min</label>` +
-      `<button data-savealerts="${id}">Save alerts</button></div>` +
-      `<button data-remove="${id}" class="danger">Remove this phone from my account</button>`);
-  }).join('') || noPhones();
-  setView(cards + panel('<h3>Gmail alerts</h3><p class="hint">Alerts are sent from your project’s Gmail sender to the address below. Airplane mode disconnects the phone from the internet, so an airplane-mode alert can reach the server only after the phone reconnects.</p>' +
-    '<label class="sw"><input type="checkbox" id="alertson"><span class="knob"></span><span>Send alert e-mails</span></label>' +
-    `<input type="text" id="alertmail" placeholder="${esc(user.email || '')}" aria-label="Alert e-mail address">` +
-    '<div class="nbar"><button id="savemail">Save</button><button id="testmail">Send test e-mail</button><span id="mailst" class="hint"></span></div>'));
-  try {
-    const u = await getDoc(doc(db, 'users', user.uid));
-    if ($('#alertson')) { $('#alertson').checked = !(u.exists() && u.data().alertsEnabled === false); $('#alertmail').value = (u.exists() && u.data().alertEmail) || ''; }
-  } catch (e) { /* defaults shown */ }
-  $('#savemail').onclick = async () => {
-    try { await setDoc(doc(db, 'users', user.uid), { alertsEnabled: $('#alertson').checked, alertEmail: $('#alertmail').value.trim(), updatedAt: Date.now() }, { merge: true }); toast('Email alert settings saved.', 'success'); }
-    catch (e) { toast('Could not save email settings: ' + e.message, 'error'); }
-  };
+      `<button data-savealerts="${id}">Save alerts</button></div>` + accessPanel);
+  }))).join('') || noPhones();
+  const alertsPanel = registeredOwner
+    ? panel('<h3>Gmail alerts</h3><p class="hint">Alerts are sent from your project’s Gmail sender to the address below. Airplane mode disconnects the phone from the internet, so an airplane-mode alert can reach the server only after the phone reconnects.</p>' +
+      '<label class="sw"><input type="checkbox" id="alertson"><span class="knob"></span><span>Send alert e-mails</span></label>' +
+      `<input type="text" id="alertmail" placeholder="${esc(user.email || '')}" aria-label="Alert e-mail address">` +
+      '<div class="nbar"><button id="savemail">Save</button><button id="testmail">Send test e-mail</button><span id="mailst" class="hint"></span></div>')
+    : panel('<h3>Gmail alerts</h3><p class="hint">A test alert is sent to the Google account currently signed in. Device-wide alert preferences are managed by registered owners.</p><button id="testmail">Send test e-mail</button>');
+  setView(cards + alertsPanel);
+  if (registeredOwner) {
+    try {
+      const u = await getDoc(doc(db, 'users', user.uid));
+      if ($('#alertson')) { $('#alertson').checked = !(u.exists() && u.data().alertsEnabled === false); $('#alertmail').value = (u.exists() && u.data().alertEmail) || ''; }
+    } catch (e) { reportFailure('loadPhoneDetails', e, { notify: false }); /* defaults shown */ }
+    try {
+      const pairSnap = await getDocs(query(collection(db, 'users', user.uid, 'pair_events'), orderBy('timestamp', 'desc'), limit(15)));
+      const pairRows = [];
+      pairSnap.forEach(x => pairRows.push(x.data()));
+      const pairTable = table(['Method', 'Result', 'Device', 'Time'], pairRows.map(x => [
+        esc(String(x.method || '')), esc(String(x.status || '')), esc(x.deviceId ? String(x.deviceId).slice(0, 10) : '—'),
+        esc(new Date(n(x.timestamp)).toLocaleString())
+      ]), 'pairing-history.csv');
+      $('#view').insertAdjacentHTML('beforeend', panel('<h3>Pairing attempt history</h3><p class="hint">Successes and failures are recorded without pairing codes or email addresses.</p>' + pairTable));
+    } catch (e) { reportFailure('loadPairingHistory', e, { notify: false }); /* pairing history is supplementary */ }
+  }
   $('#testmail').onclick = async () => {
-    try { const r = await api('testAlert'); toast('Test alert sent to ' + r.to, 'success'); } catch (e) { toast(e.message, 'error'); }
+    try { const r = await api('testAlert'); toast('Test alert sent to ' + r.to, 'success'); }
+    catch (e) { reportFailure('loadPhone', e, { notify: false }); msg(e.message); }
   };
-  try {
-    const pairSnap = await getDocs(query(collection(db, 'users', user.uid, 'pair_events'), orderBy('timestamp', 'desc'), limit(15)));
-    const pairRows = [];
-    pairSnap.forEach(x => pairRows.push(x.data()));
-    const pairTable = table(['Method', 'Result', 'Device', 'Time'], pairRows.map(x => [
-      esc(String(x.method || '')), esc(String(x.status || '')), esc(x.deviceId ? String(x.deviceId).slice(0, 10) : '—'),
-      esc(new Date(n(x.timestamp)).toLocaleString())
-    ]), 'pairing-history.csv');
-    $('#view').insertAdjacentHTML('beforeend', panel('<h3>Pairing attempt history</h3><p class="hint">Successes and failures are recorded without pairing codes or email addresses.</p>' + pairTable));
-  } catch (e) { /* pairing history is supplementary; device management remains available */ }
+  if ($('#savemail')) $('#savemail').onclick = async () => {
+    try { await setDoc(doc(db, 'users', user.uid), { alertsEnabled: $('#alertson').checked, alertEmail: $('#alertmail').value.trim(), updatedAt: Date.now() }, { merge: true }); toast('Email alert settings saved.', 'success'); }
+    catch (e) { reportFailure('saveEmailSettings', e, { notify: false }); toast('Could not save email settings: ' + e.message, 'error'); }
+  };
   $('#view').onclick = async e => {
     const t = e.target.closest('button'); if (!t) return;
-    const v = sel => $(`[${sel}="${t.dataset[sel.replace('data-', '')]}"]`);
+    const v = key => $(`[${key}="${t.dataset[key.replace('data-', '')]}"]`);
     try {
       if (t.dataset.savename) { const nm = v('data-name').value.trim(); if (nm) await updateDoc(doc(db, 'devices', t.dataset.savename), { name: nm }); toast('Renamed. The phone adopts the new name on its next sync.', 'success'); }
       else if (t.dataset.savealerts) { const id = t.dataset.savealerts; await updateDoc(doc(db, 'devices', id), { alerts: { lowBattery: Math.max(0, +document.querySelector(`[data-low="${id}"]`).value || 0), offlineMin: Math.max(0, +document.querySelector(`[data-off="${id}"]`).value || 0), leftBehindMinutes: Math.max(1, +document.querySelector(`[data-left="${id}"]`).value || 120) } }); toast('Alert settings saved.', 'success'); }
-      else if (t.dataset.remove && confirm('Remove this phone from your account? Its data stays on the phone side but you will no longer see it. You can pair it again later.'))
-        { await updateDoc(doc(db, 'devices', t.dataset.remove), { ownerUid: null, ownerEmail: deleteField(), pair: deleteField() }); toast('Phone removed.', 'success'); }
-    } catch (err) { toast('Could not save: ' + err.message, 'error'); }
+      else if (t.dataset.shareRemoveUid) {
+        if (!confirm('Remove this person’s access to the selected phone?')) return;
+        await api('revokeShare', { deviceId: t.dataset.shareRemoveDevice, uid: t.dataset.shareRemoveUid });
+        toast('Shared access removed.', 'success');
+        await phonesView();
+      }
+    } catch (err) { reportFailure('saveSettings', err, { notify: false }); toast('Could not save: ' + err.message, 'error'); }
   };
 }
 
@@ -931,7 +1060,7 @@ function haversine(a, b) {
   return 2*R*Math.atan2(Math.sqrt(x), Math.sqrt(1-x));
 }
 const coordinateText = p => `${Number(p.lat).toFixed(6)}, ${Number(p.lng).toFixed(6)}`;
-async function copyText(text) { try { await navigator.clipboard.writeText(text); toast('Copied to clipboard.', 'success'); } catch (_) { toast('Clipboard access was blocked by this browser.', 'error'); } }
+async function copyText(text) { try { await navigator.clipboard.writeText(text); toast('Copied to clipboard.', 'success'); } catch (error) { reportFailure('copyText', error, { notify: false }); toast('Clipboard access was blocked by this browser.', 'error'); } }
 async function locationView() {
   const id = primary(); if (!id) return setView(noPhones());
   setView('<div class="cards"><div class="skeleton"></div></div>' + panel('<div class="skeleton"></div>'));
@@ -961,8 +1090,8 @@ async function locationView() {
     $('#saveZone').onclick=async()=>{try{await api('setGeofence',{deviceId:id,name:$('#zoneName').value,lat:+$('#zoneLat').value,lng:+$('#zoneLng').value,radius:+$('#zoneRadius').value});toast('Geofence saved. The phone will refresh registered zones on its next sync.', 'success');locationView();}catch(e){toast('Could not save geofence: '+e.message, 'error');}};
     $('#view').querySelectorAll('[data-zone-delete]').forEach(b=>b.onclick=async()=>{try{await api('deleteGeofence',{deviceId:id,id:b.dataset.zoneDelete});toast('Geofence deleted.', 'success');locationView();}catch(e){toast(e.message, 'error');}});
     $('#createShare').onclick=async()=>{try{const r=await api('createShare',{deviceId:id,hours:+$('#shareHours').value});const url=new URL('share.html',location.href);url.searchParams.set('token',r.token);lastShareLink=url.toString();$('#shareLink').textContent=lastShareLink;await copyText(lastShareLink);toast('Share link created and copied.', 'success');}catch(e){toast('Share creation failed: '+e.message, 'error');}};
-    $('#view').querySelectorAll('[data-share-revoke]').forEach(b=>b.onclick=async()=>{try{await api('revokeShare',{deviceId:id,tokenId:b.dataset.shareRevoke});toast('Share link revoked.', 'success');locationView();}catch(e){msg(e.message);}});
-  } catch(e) { setView(empty('Could not load location data: '+e.message)); }
+    $('#view').querySelectorAll('[data-share-revoke]').forEach(b=>b.onclick=async()=>{try{await api('revokeLocationShare',{deviceId:id,tokenId:b.dataset.shareRevoke});toast('Share link revoked.', 'success');locationView();}catch(e){msg(e.message);}});
+  } catch(e) { reportFailure('locationView', e, { notify: false }); setView(empty('Could not load location data: '+e.message)); }
 }
 
 /* ---------- daily activity, period comparisons, and named places ---------- */
@@ -998,7 +1127,7 @@ async function activityView() {
       {label:'Steps',data:chartRows.map(r=>n(r.steps)),yAxisID:'y'},
       {label:'Distance km',data:chartRows.map(r=>+(n(r.distanceMeters)/1000).toFixed(2)),yAxisID:'y1'}
     ],{scales:{y:{beginAtZero:true,title:{display:true,text:'Steps'}},y1:{beginAtZero:true,position:'right',grid:{drawOnChartArea:false},title:{display:true,text:'Distance (km)'}}}});
-  } catch(e){setView(empty('Could not load activity data: '+e.message));}
+  } catch(e){reportFailure('activityView', e, { notify: false });setView(empty('Could not load activity data: '+e.message));}
 }
 
 /* ---------- Settings: alerts, usage limits, weekly summary, collection cadence and data health ---------- */
@@ -1143,9 +1272,9 @@ function refreshCadenceCards() {
 async function settingsView() {
   setView('<div class="cards"><div class="skeleton"></div><div class="skeleton"></div></div>' + panel('<div class="skeleton"></div>'));
   try {
-    const snap = await getDoc(doc(db, 'users', user.uid));
+    const snap = registeredOwner ? await getDoc(doc(db, 'users', user.uid)) : null;
     await Promise.all(Object.keys(devices).map(id => loadDevice(id)));
-    ownerSettings = snap.exists() ? snap.data() : {};
+    ownerSettings = snap && snap.exists() ? snap.data() : {};
     settingsReady = true;
     settingsRules = Array.isArray(ownerSettings.usageLimitRules) ? ownerSettings.usageLimitRules.map(r => ({ ...r })) : [];
     const masterOn = ownerSettings.alertsEnabled !== false;
@@ -1163,6 +1292,24 @@ async function settingsView() {
     }).join('') || '<p class="empty">Pair a phone to set its collection frequency.</p>';
     const weekdays = [['0','Sunday'],['1','Monday'],['2','Tuesday'],['3','Wednesday'],['4','Thursday'],['5','Friday'],['6','Saturday']];
     const hours = Array.from({ length: 24 }, (_, i) => [String(i), `${String(i).padStart(2,'0')}:00`]);
+    if (!registeredOwner) {
+      setView(
+        panel('<div class="settings-section"><h3>Collection frequency</h3><p class="hint">Choose separate intervals for dashboard-open Live, dashboard-closed Idle while the foreground tracking service is running, and background fallback. The persistent tracking notification remains visible whenever monitoring runs.</p>' + frequencyCards + '<div class="actions"><button id="settings-save-frequency" class="primary">Save collection settings</button><button id="settings-reset-frequency">Reset to defaults</button></div></div>') +
+        panel('<div class="settings-section"><h3>Test e-mail alerts</h3><p class="hint">Test emails are sent to the Google account currently signed in. Account-wide usage rules and scheduled weekly-summary preferences are managed by registered owners; the weekly test summary includes only phones shared with you.</p><div class="actions"><button id="settings-test-alert">Send test alert</button><button id="settings-test-usage">Send test usage-limit email</button><button id="settings-test-weekly">Send test weekly summary</button></div></div>') +
+        panel('<div class="settings-section"><h3>Appearance</h3><p class="hint">Theme preference is stored in this browser. System theme is used until you choose Light or Dark.</p><button id="settings-theme">Use ' + (document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark') + ' theme</button></div>') +
+        panel('<div class="settings-section"><h3>Data health</h3><p class="hint">Green = on time; amber = late; red = stalled after more than three expected intervals. Permission and battery-saving hints appear when known.</p><div id="settings-health-content">' + healthPanel() + '</div></div>') +
+        diagnosticsPanelHtml()
+      );
+      bindDiagnosticsPanel();
+      $('#settings-test-alert').onclick = async () => { try { const r = await api('testAlert'); toast('Test alert sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testEmail', e, { notify: false }); toast(e.message, 'error'); } };
+      $('#settings-test-usage').onclick = async () => { try { const r = await api('testUsageLimit'); toast('Test usage-limit email sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testEmail', e, { notify: false }); toast(e.message, 'error'); } };
+      $('#settings-test-weekly').onclick = async () => { try { const r = await api('testWeeklySummary'); toast('Test weekly summary sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testEmail', e, { notify: false }); toast(e.message, 'error'); } };
+      $('#settings-theme').onclick = () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); settingsView(); };
+      $('#settings-save-frequency').onclick = saveFrequencies;
+      $('#settings-reset-frequency').onclick = resetFrequencies;
+      $('#view').querySelectorAll('[id^="freq-live-"],[id^="freq-idle-"],[id^="freq-bg-"]').forEach(el => el.addEventListener('change', () => updateCadenceEstimateFromInputs(el.id)));
+      return;
+    }
     setView(
       panel('<div class="settings-section"><h3>Email alerts</h3><p class="hint">The existing master switch gates all alert, usage-limit, and weekly-summary email.</p><label class="sw"><input type="checkbox" id="settings-alerts" ' + (masterOn ? 'checked' : '') + '><span class="knob"></span><span>Send alert e-mails</span></label><label>Alert email address<input type="email" id="settings-alert-email" maxlength="254" value="' + esc(ownerSettings.alertEmail || '') + '" placeholder="' + esc(user.email || '') + '"></label><button id="settings-test-alert">Send test alert</button></div>') +
       panel('<div class="settings-section"><h3>Collection frequency</h3><p class="hint">Choose separate intervals for dashboard-open Live, dashboard-closed Idle while the foreground tracking service is running, and background fallback. Intervals shorter than 15 minutes run only while the visible MonitoringService/LiveService is active; WorkManager cannot run below 15 minutes. The persistent tracking notification remains visible whenever monitoring runs.</p>' + frequencyCards + '<div class="actions"><button id="settings-save-frequency" class="primary">Save collection settings</button><button id="settings-reset-frequency">Reset to defaults</button></div></div>') +
@@ -1170,9 +1317,11 @@ async function settingsView() {
       panel('<div class="settings-section"><h3>Weekly summary</h3><p class="hint">Off by default. An hourly Apps Script trigger sends one combined email for all phones at your chosen local day and hour.</p><label class="sw"><input type="checkbox" id="weekly-enabled" ' + (ownerSettings.weeklySummaryEnabled === true ? 'checked' : '') + '><span class="knob"></span><span>Enable weekly summary</span></label><div class="formgrid"><label>Day<select id="weekly-day">' + weekdays.map(([v,l]) => `<option value="${v}" ${Number(ownerSettings.weeklySummaryDay ?? 1) === Number(v) ? 'selected' : ''}>${l}</option>`).join('') + '</select></label><label>Hour<select id="weekly-hour">' + hours.map(([v,l]) => `<option value="${v}" ${Number(ownerSettings.weeklySummaryHour ?? 9) === Number(v) ? 'selected' : ''}>${l}</option>`).join('') + '</select></label><label>Time zone<input id="settings-timezone" value="' + esc(ownerSettings.timeZone || scriptTimeZone || 'UTC') + '" placeholder="Asia/Kolkata"></label></div><p class="privacy-note">Privacy: each summary includes its date range and time zone; per phone it lists screen-time/unlock totals, daily averages and prior-week change, top 5 apps, 3 busiest hours, steps/distance when available, and up to 30 place labels with dwell time. It excludes coordinates, notification text and map links, and ends with the opt-out instruction.</p><button id="test-weekly-summary">Send me a test summary now</button><p class="hint" id="weekly-status"></p></div>') +
       panel('<div class="settings-section"><h3>Appearance</h3><p class="hint">Theme preference is stored in this browser. System theme is used until you choose Light or Dark.</p><button id="settings-theme">Use ' + (document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark') + ' theme</button></div>') +
       panel('<div class="settings-section"><h3>Data health</h3><p class="hint">Green = on time; amber = late; red = stalled after more than three expected intervals. Permission and battery-saving hints appear when known.</p><div id="settings-health-content">' + healthPanel() + '</div></div>') +
-      '<div class="actions"><button id="settings-save-all" class="primary">Save settings</button></div>'
+      '<div class="actions"><button id="settings-save-all" class="primary">Save settings</button></div>' +
+      diagnosticsPanelHtml()
     );
-    $('#settings-test-alert').onclick = async () => { try { const r = await api('testAlert'); toast('Test alert sent to ' + r.to, 'success'); } catch (e) { toast(e.message, 'error'); } };
+    bindDiagnosticsPanel();
+    $('#settings-test-alert').onclick = async () => { try { const r = await api('testAlert'); toast('Test alert sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testEmail', e, { notify: false }); toast(e.message, 'error'); } };
     $('#settings-theme').onclick = () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); settingsView(); };
     $('#settings-save-frequency').onclick = saveFrequencies;
     $('#settings-reset-frequency').onclick = resetFrequencies;
@@ -1208,11 +1357,11 @@ async function settingsView() {
     });
     $('#usage-rules').addEventListener('click', e => { const b = e.target.closest('[data-rule-remove]'); if (!b) return; settingsRules.splice(Number(b.dataset.ruleRemove), 1); settingsView(); });
     $('#save-usage').onclick = saveUsageLimits;
-    $('#test-usage-email').onclick = async () => { try { const r = await api('testUsageLimit'); toast('Usage-limit test sent to ' + r.to, 'success'); } catch (e) { toast(e.message, 'error'); } };
-    $('#test-weekly-summary').onclick = async () => { try { const r = await api('testWeeklySummary'); toast('Weekly-summary test sent to ' + r.to, 'success'); } catch (e) { toast(e.message, 'error'); } };
+    $('#test-usage-email').onclick = async () => { try { const r = await api('testUsageLimit'); toast('Usage-limit test sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testEmail', e, { notify: false }); toast(e.message, 'error'); } };
+    $('#test-weekly-summary').onclick = async () => { try { const r = await api('testWeeklySummary'); toast('Weekly-summary test sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testEmail', e, { notify: false }); toast(e.message, 'error'); } };
     $('#settings-save-all').onclick = saveSettingsAll;
     $('#weekly-enabled').onchange = () => { ownerSettings.weeklySummaryEnabled = $('#weekly-enabled').checked; };
-  } catch (e) { setView(empty('Could not load Settings: ' + e.message)); }
+  } catch (e) { reportFailure('settingsView', e, { notify: false }); setView(empty('Could not load Settings: ' + e.message) + diagnosticsPanelHtml()); bindDiagnosticsPanel(); }
 }
 function newRuleId() { return (window.crypto && crypto.randomUUID) ? crypto.randomUUID().replace(/-/g, '').slice(0, 20) : 'rule' + Date.now() + Math.floor(Math.random() * 10000); }
 function cadenceValuesFromInputs(id) {
@@ -1259,11 +1408,11 @@ async function saveFrequencies(quiet = false) {
       Object.assign(devices[id], values, metadata);
     }
     if (!quiet) toast(skipped ? `Saved Normal-mode phones. ${skipped} phone(s) skipped because Battery Saver / Ultra Saver overrides cadence.` : 'Collection settings saved. Active tracking services apply changes within about 15 seconds; background fallback applies on its next run.', 'success');
-    try { for (const id of scope()) await api('command', { deviceId: id, type: 'sync_now', params: {} }); } catch (_) { }
+    try { for (const id of scope()) await api('command', { deviceId: id, type: 'sync_now', params: {} }); } catch (error) { reportFailure('refreshAfterCadenceSave', error, { notify: false }); }
     const healthContent = $('#settings-health-content'); if (healthContent) healthContent.innerHTML = healthPanel();
     healthDotUpdate();
     return true;
-  } catch (e) { if (!quiet) toast('Could not save collection settings: ' + e.message, 'error'); return false; }
+  } catch (e) { reportFailure('saveFrequencies', e, { notify: false }); if (!quiet) toast('Could not save collection settings: ' + e.message, 'error'); return false; }
 }
 async function resetFrequencies() {
   const defaults = { collectionLiveSeconds: 15, collectionIdleMinutes: 1, collectionFrequencyMinutes: 15,
@@ -1275,10 +1424,10 @@ async function resetFrequencies() {
       Object.assign(devices[id], defaults);
     }
     settingsView();
-    try { for (const id of scope()) await api('command', { deviceId: id, type: 'sync_now', params: {} }); } catch (_) { }
+    try { for (const id of scope()) await api('command', { deviceId: id, type: 'sync_now', params: {} }); } catch (error) { reportFailure('refreshAfterCadenceSave', error, { notify: false }); }
     toast('Collection settings reset to defaults.', 'success');
     healthDotUpdate();
-  } catch (e) { toast('Could not reset collection settings: ' + e.message, 'error'); }
+  } catch (e) { reportFailure('resetFrequencies', e, { notify: false }); toast('Could not reset collection settings: ' + e.message, 'error'); }
 }
 function validateUsageRules() {
   if (settingsRules.length > 30) throw new Error('Maximum 30 total usage rules.');
@@ -1300,14 +1449,14 @@ async function saveUsageLimits() {
     await setDoc(doc(db, 'users', user.uid), { usageLimitsEnabled: $('#usage-enabled').checked, usageLimitRules: settingsRules, updatedAt: Date.now() }, { merge: true });
     ownerSettings.usageLimitsEnabled = $('#usage-enabled').checked;
     toast('Usage limits saved.', 'success');
-  } catch (e) { toast('Could not save usage limits: ' + e.message, 'error'); }
+  } catch (e) { reportFailure('saveUsageLimits', e, { notify: false }); toast('Could not save usage limits: ' + e.message, 'error'); }
 }
 async function saveSettingsAll() {
   try {
     validateUsageRules();
     const timeZone = ($('#settings-timezone')?.value || scriptTimeZone || 'UTC').trim();
     if (timeZone.length > 80) throw new Error('Time zone value is too long.');
-    try { new Intl.DateTimeFormat('en-US', { timeZone }).format(new Date()); } catch (_) { throw new Error('Enter a valid IANA time zone, for example Asia/Kolkata.'); }
+    try { new Intl.DateTimeFormat('en-US', { timeZone }).format(new Date()); } catch (error) { reportFailure('validateTimeZone', error, { notify: false }); throw new Error('Enter a valid IANA time zone, for example Asia/Kolkata.', { cause: error }); }
     const values = {
       alertsEnabled: $('#settings-alerts').checked,
       alertEmail: $('#settings-alert-email').value.trim(),
@@ -1325,7 +1474,7 @@ async function saveSettingsAll() {
     await Promise.all(Object.keys(devices).map(id => updateDoc(doc(db, 'devices', id), { collectionTimeZone: timeZone })));
     const frequencySaved = await saveFrequencies(true);
     toast(frequencySaved ? 'Settings saved.' : 'Email settings saved, but collection frequency could not be saved.', frequencySaved ? 'success' : 'error');
-  } catch (e) { toast('Could not save settings: ' + e.message, 'error'); }
+  } catch (e) { reportFailure('saveSettingsAll', e, { notify: false }); toast('Could not save settings: ' + e.message, 'error'); }
 }
 function setTheme(theme, persist = true) {
   const chosen = theme === 'dark' ? 'dark' : 'light';
@@ -1336,7 +1485,7 @@ function setTheme(theme, persist = true) {
     const css = getComputedStyle(document.documentElement);
     Chart.defaults.color = css.getPropertyValue('--mute').trim();
     Chart.defaults.borderColor = css.getPropertyValue('--line').trim();
-    charts.forEach(c => { try { c.destroy(); } catch (_) {} }); charts = [];
+    charts.forEach(c => { try { c.destroy(); } catch (error) { reportFailure('destroyChart', error, { notify: false }); } }); charts = [];
   }
 }
 function updateResponsiveNav() {
@@ -1402,7 +1551,7 @@ async function load(quiet) {
     rebuild();
     msg('Updated ' + new Date().toLocaleString());
     if (!(quiet && tab === 'remote')) render();
-  } catch (e) { console.error('[DEBUG] load() failed:', e); msg('Could not load data: ' + e.message); }
+  } catch (e) { reportFailure('load', e, { notify: false }); msg('Could not load data: ' + e.message); }
 }
 
 /* ---------- realtime listeners ---------- */
@@ -1436,12 +1585,19 @@ function fillSelect() {
 }
 function startDevices() {
   console.log('[DEBUG] startDevices called, user.uid =', user && user.uid);
-  unsubs.push(onSnapshot(query(collection(db, 'devices'), where('ownerUid', '==', user.uid)), async snap => {
+  const deviceQuery = registeredOwner
+    ? collection(db, 'devices')
+    : query(collection(db, 'devices'), where('sharedUids', 'array-contains', user.uid));
+  unsubs.push(onSnapshot(deviceQuery, async snap => {
     console.log('[DEBUG] devices snapshot fired, doc count =', snap.docs.length, snap.docs.map(d => d.id));
-    const prev = new Set(Object.keys(devices)), now = {};
+    const priorDevices = devices;
+    const prev = new Set(Object.keys(priorDevices)), now = {};
     snap.docs.forEach(d => { now[d.id] = d.data(); });
+    const sharedAccessChanged = snap.docs.some(d =>
+      JSON.stringify((priorDevices[d.id] && priorDevices[d.id].sharedUids) || []) !== JSON.stringify(now[d.id].sharedUids || [])
+    );
     devices = now;
-    if (ownerTimeZone) snap.docs.forEach(d => { if (d.data().collectionTimeZone !== ownerTimeZone) updateDoc(doc(db, 'devices', d.id), { collectionTimeZone: ownerTimeZone }).catch(() => {}); });
+    if (registeredOwner && ownerTimeZone) snap.docs.forEach(d => { if (d.data().collectionTimeZone !== ownerTimeZone) updateDoc(doc(db, 'devices', d.id), { collectionTimeZone: ownerTimeZone }).catch(error => reportFailure('updateDeviceTimeZone:' + d.id, error, { notify: false })); });
     const added = Object.keys(now).filter(id => !prev.has(id)), gone = [...prev].filter(id => !now[id]);
     gone.forEach(detachDevice);
     const saved = store_.get(K.sel); if (!prev.size && saved && (saved === 'all' || now[saved])) sel = saved;
@@ -1452,23 +1608,26 @@ function startDevices() {
       await load(true); heartbeat();
       if (!Object.keys(now).length) { rebuild(); render(); msg(''); }
     } else if (tab === 'settings') { refreshCadenceCards(); }
-    else if (tab === 'phones' && !(document.activeElement && document.activeElement.tagName === 'INPUT')) { /* keep the form as is */ }
+    else if (tab === 'phones' && sharedAccessChanged && !(document.activeElement && document.activeElement.tagName === 'INPUT')) {
+      await phonesView();
+    }
   }, e => { console.error('[DEBUG] devices snapshot error:', e.code, e.message); msg('Could not read your phones: ' + e.message); }));
 }
 
 /* ---------- live mode: while this page is open, ask each phone to report every 15 s ---------- */
 async function heartbeat() {
   if (document.hidden || !$('#auto').checked || !user) return;
-  for (const id of scope()) { if (isFrozen(devices[id])) continue; try { await api('heartbeat', { deviceId: id }); } catch (e) { /* phone may be offline */ } }
+  for (const id of scope()) { if (isFrozen(devices[id])) continue; try { await api('heartbeat', { deviceId: id }); } catch (e) { reportFailure('heartbeat:' + id, e, { notify: false }); /* phone may be offline */ } }
 }
 setInterval(heartbeat, 30000);
 // Keep the Firebase session alive/validated even when the Live heartbeat is switched off.
 setInterval(async () => {
   if (!user || document.hidden) return;
   try { await user.getIdToken(); }
-  catch (_) {
+  catch (error) {
+    reportFailure('refreshGoogleToken', error, { notify: false });
     stopAll(); showLogin('Your Google sign-in session expired. Sign in again to continue.');
-    try { await signOut(auth); } catch (_) { }
+    try { await signOut(auth); } catch (error) { reportFailure('signOut', error, { notify: false }); }
   }
 }, 60000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) heartbeat(); });
@@ -1481,27 +1640,27 @@ async function openScan() {
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
     const v = $('#vid'); v.srcObject = stream; await v.play();
     scanning = true; $('#scanmsg').textContent = 'Point the camera at the QR code on the phone.'; scanLoop();
-  } catch (e) { $('#scanmsg').textContent = 'Camera not available (' + e.message + '). Choose a photo of the QR code below instead.'; }
+  } catch (e) { reportFailure('openScan', e, { notify: false }); $('#scanmsg').textContent = 'Camera not available (' + e.message + '). Choose a photo of the QR code below instead.'; }
 }
 function stopScan() { scanning = false; if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; } $('#vid').srcObject = null; }
 async function scanLoop() {
   const v = $('#vid'), c = $('#qrcanvas'), g = c.getContext('2d', { willReadFrequently: true });
   let det = null;
-  if ('BarcodeDetector' in window) { try { det = new BarcodeDetector({ formats: ['qr_code'] }); } catch (e) { det = null; } }
+  if ('BarcodeDetector' in window) { try { det = new BarcodeDetector({ formats: ['qr_code'] }); } catch (e) { reportFailure('createBarcodeDetector', e, { notify: false }); det = null; } }
   while (scanning) {
     if (v.readyState >= 2) {
       let text = '';
       try {
         if (det) { const r = await det.detect(v); if (r.length) text = r[0].rawValue; }
         else if (window.jsQR) { c.width = v.videoWidth; c.height = v.videoHeight; g.drawImage(v, 0, 0); const im = g.getImageData(0, 0, c.width, c.height); const q = jsQR(im.data, c.width, c.height); if (q) text = q.data; }
-      } catch (e) { /* try again */ }
+      } catch (e) { reportFailure('scanQrFrame', e, { notify: false }); /* try again */ }
       if (text && await handleQr(text)) return;
     }
     await sleep(det ? 150 : 250);
   }
 }
 async function handleQr(text) {
-  let o; try { o = JSON.parse(text); } catch (e) { return false; }
+  let o; try { o = JSON.parse(text); } catch (e) { reportFailure('parseQrPayload', e, { notify: false }); return false; }
   if (!o || o.v !== 1 || !o.d || !o.c) return false;
   stopScan(); $('#scanmsg').textContent = 'Pairing…';
   try {
@@ -1509,7 +1668,7 @@ async function handleQr(text) {
     $('#scanmsg').textContent = `Paired “${r.name}” ✓ It will appear in the phone list now.`;
     store_.set(K.sel, o.d); sel = o.d;
     setTimeout(() => { $('#scan').close(); }, 1500);
-  } catch (e) { $('#scanmsg').textContent = 'Pairing failed: ' + e.message + ' — close this and try again.'; }
+  } catch (e) { reportFailure('handleQr', e, { notify: false }); $('#scanmsg').textContent = 'Pairing failed: ' + e.message + ' — close this and try again.'; }
   return true;
 }
 $('#qrfile').addEventListener('change', e => {
@@ -1541,7 +1700,7 @@ $('#pairpinsubmit').addEventListener('click', async () => {
     $('#pairpinmsg').textContent = `Paired “${result.name || 'Phone'}” ✓`;
     await phonesView();
     setTimeout(() => $('#pairpin-dialog').close(), 900);
-  } catch (e) { $('#pairpinmsg').textContent = 'Pairing failed: ' + e.message; }
+  } catch (e) { reportFailure('pairWithPin', e, { notify: false }); $('#pairpinmsg').textContent = 'Pairing failed: ' + e.message; }
   finally { button.disabled = false; }
 });
 
@@ -1557,23 +1716,32 @@ function showLogin(t) {
   const pin = $('#pairpin-dialog'); if (pin && pin.open) pin.close();
   $('#login').hidden = false; $('#app').hidden = true; $('#loginmsg').textContent = t || '';
 }
-function stopAll() { void cleanupPhotos(); photosAuthorized = false; photosPendingOpen = false; unsubs.forEach(f => f()); unsubs = []; Object.keys(deviceUnsubs).forEach(detachDevice); stopAudit(); devices = {}; store = {}; liveNotes = {}; cal = null; notes = null; }
+function stopAll() { registeredOwner = false; maxSharedUsers = 5; $('#pairing-actions').hidden = false; void cleanupPhotos(); photosAuthorized = false; photosPendingOpen = false; unsubs.forEach(f => f()); unsubs = []; Object.keys(deviceUnsubs).forEach(detachDevice); stopAudit(); devices = {}; store = {}; liveNotes = {}; cal = null; notes = null; }
 async function boot() {
   showLogin('Verifying your Google account…');
   try {
-    const bootInfo = await api('bootstrap');                          // validates Google provider + Apps Script owner allowlist
+    const bootInfo = await api('bootstrap');
     scriptTimeZone = bootInfo.scriptTimeZone || 'UTC';
-    const ownerDoc = await getDoc(doc(db, 'users', user.uid));
-    ownerTimeZone = ownerDoc.exists() ? String(ownerDoc.data().timeZone || scriptTimeZone || 'UTC') : String(scriptTimeZone || 'UTC');
-    if (!ownerDoc.exists() || ownerDoc.data().ownerAllowed !== true) throw new Error('Owner access has not been authorized. Check the Apps Script OWNER_EMAILS allowlist.');
+    registeredOwner = bootInfo.registeredOwner === true || bootInfo.ownerAllowed === true;
+    maxSharedUsers = Number(bootInfo.maxSharedUsers) > 0 ? Number(bootInfo.maxSharedUsers) : 5;
+    ownerTimeZone = registeredOwner ? String(bootInfo.ownerTimeZone || scriptTimeZone || 'UTC') : '';
+    // Only registered owners can read their private /users/{uid} configuration document.
+    if (registeredOwner) {
+      const ownerDoc = await getDoc(doc(db, 'users', user.uid));
+      ownerTimeZone = ownerDoc.exists() ? String(ownerDoc.data().timeZone || ownerTimeZone || scriptTimeZone || 'UTC') : String(ownerTimeZone || scriptTimeZone || 'UTC');
+    }
+    $('#pairing-actions').hidden = registeredOwner;
     $('#range-from').value = cutoff(); $('#range-to').value = today();
-    const m = await getDoc(doc(db, 'meta', 'schema'));
-    if (m.exists() && m.data().version > SCHEMA) $('#banner').innerHTML = '<div class="note">A newer version of this website is available. <button onclick="location.reload()">Reload</button></div>';
+    if (registeredOwner) {
+      const m = await getDoc(doc(db, 'meta', 'schema'));
+      if (m.exists() && m.data().version > SCHEMA) $('#banner').innerHTML = '<div class="note">A newer version of this website is available. <button onclick="location.reload()">Reload</button></div>';
+    }
     $('#who').textContent = user.email || 'Account';
     $('#menu-email').textContent = user.email || '';
     $('#login').hidden = true; $('#app').hidden = false;
     updateResponsiveNav(); buildMobileMore(); renderStatusStrip(); healthDotUpdate(); startDevices();
   } catch (e) {
+    reportFailure('boot', e, { notify: false });
     stopAll(); showLogin(e.message || 'Could not authorize this Google account.');
   }
 }
@@ -1582,11 +1750,11 @@ function startFirebase() {
   fbApp = initializeApp(FIREBASE_CONFIG); auth = getAuth(fbApp); db = getFirestore(fbApp);
   onAuthStateChanged(auth, async u => {
     user = u;
-    if (!u) { stopAll(); showLogin('Sign in with the owner Google account to view this dashboard.'); return; }
+    if (!u) { stopAll(); showLogin('Sign in with your Google account to view registered devices or accept a shared invitation.'); return; }
     const googleProvider = (u.providerData || []).some(p => p.providerId === 'google.com');
     if (!googleProvider) {
       stopAll(); showLogin('This website requires Google sign-in.');
-      try { await signOut(auth); } catch (_) { }
+      try { await signOut(auth); } catch (error) { reportFailure('signOut', error, { notify: false }); }
       return;
     }
     await boot();
@@ -1595,8 +1763,13 @@ function startFirebase() {
 $('#signin').addEventListener('click', async () => {
   try { await signInWithPopup(auth, new GoogleAuthProvider()); }
   catch (e) {
-    if (e.code === 'auth/popup-blocked' || e.code === 'auth/operation-not-supported-in-this-environment') signInWithRedirect(auth, new GoogleAuthProvider());
-    else if (e.code !== 'auth/popup-closed-by-user') $('#loginmsg').textContent = 'Sign-in failed: ' + e.message;
+    if (e.code === 'auth/popup-blocked' || e.code === 'auth/operation-not-supported-in-this-environment') {
+      try { await signInWithRedirect(auth, new GoogleAuthProvider()); }
+      catch (redirectError) { reportFailure('signInWithRedirect', redirectError); $('#loginmsg').textContent = 'Sign-in redirect failed: ' + redirectError.message; }
+    } else if (e.code !== 'auth/popup-closed-by-user') {
+      reportFailure('signInWithPopup', e, { notify: false });
+      $('#loginmsg').textContent = 'Sign-in failed: ' + e.message;
+    }
   }
 });
 $('#account-chip').addEventListener('click', () => {
@@ -1667,8 +1840,9 @@ $('#power-mode').addEventListener('change', async e => {
     renderStatusStrip(); refreshCadenceCards(); healthDotUpdate();
     toast(`${powerModeLabel(value)} selected. The phone applies it when it receives the policy update.`, 'success');
     try { await api('command', { deviceId: id, type: 'sync_now', params: {} }); }
-    catch (_) { toast('Saved to Firestore; the phone will apply it on its next sync.'); }
+    catch (error) { reportFailure('powerModeRemoteSync', error, { notify: false }); toast('Saved to Firestore; the phone will apply it on its next sync.'); }
   } catch (error) {
+    reportFailure('changePowerMode', error, { notify: false });
     toast('Could not change power mode: ' + error.message, 'error');
     renderStatusStrip();
   } finally { e.target.disabled = false; renderStatusStrip(); }
@@ -1690,7 +1864,13 @@ let installEvt = null;
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('#install').hidden = false; });
 $('#install').addEventListener('click', async () => { if (!installEvt) return; installEvt.prompt(); await installEvt.userChoice; installEvt = null; $('#install').hidden = true; });
 window.addEventListener('appinstalled', () => { $('#install').hidden = true; });
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', event => {
+    if (event.data && event.data.type === 'AT_SERVICE_WORKER_FAILURE')
+      reportFailure(event.data.failure?.feature || 'serviceWorker', new Error(event.data.failure?.message || 'Service worker failure'));
+  });
+  navigator.serviceWorker.register('sw.js').catch(error => reportFailure('registerServiceWorker', error, { notify: false }));
+}
 
 if (window.Chart) {
   const css = getComputedStyle(document.documentElement);
