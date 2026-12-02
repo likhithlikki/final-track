@@ -198,3 +198,28 @@ mark{background:#ffe08a;color:#352500;border-radius:2px;padding:0 1px}
 
 /* Browser-side function diagnostics */
 .diagnostic-list{margin:8px 0 12px;padding-left:20px}.diagnostic-list li{margin:8px 0;overflow-wrap:anywhere}.diagnostic-list small{display:block;color:var(--mute);font-size:12px;margin-top:3px;overflow-wrap:anywhere}
+
+
+/* Phone-derived live status */
+.live-status-banner { display:block; padding:.65rem .9rem; margin:.45rem 0 .6rem; border:1px solid var(--line); border-radius:12px; background:var(--panel); color:var(--text); font-size:.88rem; }
+.live-status-banner.stale { opacity:.72; }
+.live-status-head { display:flex; align-items:center; justify-content:space-between; gap:.65rem; flex-wrap:wrap; }
+.live-status-main { display:flex; align-items:baseline; flex-wrap:wrap; gap:.55rem; min-width:0; }
+.live-status-banner .live-status-kicker { text-transform:uppercase; letter-spacing:.06em; color:var(--mute); font-size:.68rem; font-weight:700; }
+.live-status-banner b { font-size:1rem; }
+.live-status-body { display:flex; flex-wrap:wrap; align-items:center; gap:.55rem; margin-top:.45rem; }
+.live-status-body[hidden] { display:none; }
+#live-status-toggle { white-space:nowrap; }
+
+.nrow.watched{border-left:4px solid var(--accent);background:color-mix(in srgb,var(--accent) 7%,var(--panel));padding-left:9px;border-radius:5px}.watch-match-badge{display:inline-block;margin-left:7px;padding:1px 7px;border-radius:10px;background:var(--accent);color:#fff;font-size:11px;font-weight:700}
+
+.live-status-confidence{font-size:.76rem;color:var(--mute)}
+.live-status-notification{display:flex;flex-wrap:wrap;gap:.35rem .55rem;align-items:center;width:100%;padding:.5rem .65rem;border-left:3px solid var(--accent);border-radius:7px;background:var(--surface);animation:liveflash 1.2s ease-in-out 2}
+.live-status-notification.watched{border-left-color:var(--good);background:color-mix(in srgb,var(--good) 10%,var(--panel))}
+.live-status-timeline{width:100%;font-size:.8rem;color:var(--mute)}
+.live-status-timeline ol{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:.25rem .8rem;margin:.4rem 0 0;padding-left:1.2rem}
+.live-status-timeline li{display:flex;gap:.45rem;align-items:baseline;min-width:0}
+.live-status-timeline time{font-variant-numeric:tabular-nums;white-space:nowrap}
+.live-status-timeline small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.watch-highlight-badge{display:inline-block;padding:.12rem .4rem;border-radius:999px;background:color-mix(in srgb,var(--accent) 14%,var(--panel));color:var(--accent);font-size:.75rem;font-weight:650;white-space:nowrap}
+@keyframes liveflash{0%,100%{opacity:1}50%{opacity:.7}}

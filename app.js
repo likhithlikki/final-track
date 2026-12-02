@@ -1,7 +1,7 @@
 import { FIREBASE_CONFIG, BACKEND_URL, SCHEMA } from './config.js';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import { getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signOut } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
-import { getFirestore, collection, doc, query, where, orderBy, limit, onSnapshot, getDocs, getDoc, updateDoc, setDoc, deleteField, deleteDoc, Timestamp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+import { getFirestore, collection, doc, query, where, orderBy, limit, onSnapshot, getDocs, getDoc, updateDoc, setDoc, deleteField, deleteDoc, Timestamp, runTransaction, writeBatch } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
 const $ = s => document.querySelector(s);
 const K = { sel: 'at_sel', auto: 'at_auto', seen: 'at_notif_seen', theme: 'at_theme' };
@@ -10,6 +10,7 @@ const CATS = ['All', 'Birthdays', 'Holidays', 'Festivals', 'Meetings', 'Reminder
 
 /* ---------- state ---------- */
 let fbApp = null, auth = null, db = null, user = null;
+let signInRequestInFlight = false; // Prevent overlapping Google popup requests.
 let registeredOwner = false, maxSharedUsers = 5;
 let devices = {};            // deviceId -> device document (live)
 let sel = 'all';             // 'all' or a deviceId
@@ -17,14 +18,14 @@ let store = {};              // deviceId -> { usage, screen, hourly, samples, ro
 let data = { appUsage: [], screen: [], device: [], calendar: [], summary: [], hourly: [] };
 let cal = null, days = 7, tab = 'overview', charts = [], customStart = '', customEnd = '';
 let ownerSettings = {}, settingsReady = false, scriptTimeZone = 'UTC', ownerTimeZone = '', settingsRules = [];
-let exportSerial = 0, exportTables = new Map(), nGroupByApp = false;
+let exportSerial = 0, exportTables = new Map(), nGroupByApp = false, nPinWatch = true;
 let calCat = 'All', calQ = '', calLimit = 150;
 let notes = null, notesAt = 0, nMode = 'day', nDate = '', nApp = '', nSort = 'time_desc', nQ = '', nLimit = 200;
 let devRange = '24h', devBucket = 'auto';
 let atRes = 'hour', atRange = '24h', atApp = '';
 let ctl = '';                 // device the Remote tab controls
 let activityRange = 'week', lastShareLink = '';
-let liveNotes = {}, unsubs = [], deviceUnsubs = {}, auditUnsub = null;
+let liveNotes = {}, liveStatuses = {}, unsubs = [], deviceUnsubs = {}, auditUnsub = null;
 // Temporary photo relay state. No thumbnails or full images are persisted in browser storage.
 let photosAuthorized = false, photosPendingOpen = false, photosDeviceId = '', photoItems = new Map(), photoBatchUnsubs = [];
 let photoDocPaths = new Set(), photoBatchRefs = [], photoFullUnsub = null, photoFullPath = '', photoCursor = null, photoBusy = false;
@@ -46,7 +47,7 @@ function errorDescription(error) {
 }
 function readDiagnostics() {
   try { const rows = JSON.parse(localStorage.getItem(AT_DIAGNOSTICS_KEY) || '[]'); return Array.isArray(rows) ? rows : []; }
-  catch (_) { return []; }
+  catch (error) { console.warn('[ActivityTracker] readDiagnostics failed; local diagnostics may be unavailable:', error && error.message || error); return []; }
 }
 function reportFailure(feature, error, options = {}) {
   const detail = errorDescription(error);
@@ -79,13 +80,16 @@ function atCaptureListener(target, type, listener, capture) {
   if (!listenerMap) { listenerMap = new WeakMap(); targetMap.set(key, listenerMap); }
   let wrapped = listenerMap.get(listener);
   if (!wrapped) {
-    const feature = `event:${type}:${target.id || target.nodeName || (target === window ? 'window' : 'document')}`;
+    const feature = `event:${type}:${target.id ? '#' + target.id : target.getAttribute?.('aria-label') || target.nodeName || (target === window ? 'window' : 'document')}`;
     wrapped = function (event) {
+      const control = event && (event.currentTarget && 'disabled' in event.currentTarget ? event.currentTarget : event.target?.closest?.('button'));
+      const wasDisabled = control && 'disabled' in control ? control.disabled : null;
+      const restoreAfterFailure = () => { if (control && wasDisabled !== null) control.disabled = wasDisabled; };
       try {
         const result = typeof listener === 'function' ? listener.call(this, event) : listener.handleEvent.call(listener, event);
-        if (result && typeof result.then === 'function') result.catch(error => reportFailure(feature, error));
+        if (result && typeof result.then === 'function') return result.catch(error => { reportFailure(feature, error); restoreAfterFailure(); return undefined; });
         return result;
-      } catch (error) { reportFailure(feature, error); return undefined; }
+      } catch (error) { reportFailure(feature, error); restoreAfterFailure(); return undefined; }
     };
     listenerMap.set(listener, wrapped);
   }
@@ -118,6 +122,61 @@ function atCaptureListener(target, type, listener, capture) {
     event.preventDefault();
   };
 })();
+// Guard DOM0 onclick assignments as well as addEventListener handlers. This keeps promise rejections
+// attached to a named element action and restores the original enabled state after a failed click.
+(function installDom0Guards() {
+  const properties = ['onclick', 'onchange', 'oninput', 'onsubmit', 'onload', 'onerror'];
+  const prototypes = [typeof HTMLElement !== 'undefined' ? HTMLElement.prototype : null,
+    typeof HTMLImageElement !== 'undefined' ? HTMLImageElement.prototype : null];
+  const installed = new Set();
+  properties.forEach(property => prototypes.forEach(startProto => {
+    let proto = startProto, owner = null, descriptor = null;
+    while (proto && !descriptor) {
+      const current = Object.getOwnPropertyDescriptor(proto, property);
+      if (current && current.get && current.set) { owner = proto; descriptor = current; break; }
+      proto = Object.getPrototypeOf(proto);
+    }
+    if (!owner || !descriptor || !descriptor.configurable || installed.has(owner.constructor.name + ':' + property)) return;
+    installed.add(owner.constructor.name + ':' + property);
+    Object.defineProperty(owner, property, {
+      configurable: descriptor.configurable, enumerable: descriptor.enumerable, get: descriptor.get,
+      set(listener) {
+        if (typeof listener !== 'function') return descriptor.set.call(this, listener);
+        const element = this;
+        const feature = `${property.slice(2)}:${element.id ? '#' + element.id : element.getAttribute?.('aria-label') || element.tagName || element.constructor?.name || 'element'}`;
+        const wrapped = function (event) {
+          const control = 'disabled' in element ? element : event?.target?.closest?.('button');
+          const wasDisabled = control && 'disabled' in control ? control.disabled : null;
+          const restoreAfterFailure = () => { if (control && wasDisabled !== null) control.disabled = wasDisabled; };
+          try {
+            const result = listener.call(this, event);
+            if (result && typeof result.then === 'function') return result.catch(error => { reportFailure(feature, error); restoreAfterFailure(); return undefined; });
+            return result;
+          } catch (error) { reportFailure(feature, error); restoreAfterFailure(); return undefined; }
+        };
+        return descriptor.set.call(this, wrapped);
+      }
+    });
+  }));
+  if (!installed.size) console.warn('[ActivityTracker] DOM0 event guards unavailable; addEventListener guards remain active.');
+})();
+function onSnapshotGuarded(reference, next, errorCallback, featureLabel) {
+  const feature = featureLabel || `Firestore onSnapshot:${reference?.path || 'unknown-reference'}`;
+  try {
+    return onSnapshot(reference, snapshot => {
+      try {
+        const result = next(snapshot);
+        if (result && typeof result.then === 'function') result.catch(error => reportFailure(feature, error));
+      } catch (error) { reportFailure(feature, error); }
+    }, error => {
+      reportFailure(feature, error, { notify: typeof errorCallback !== 'function' });
+      if (typeof errorCallback === 'function') {
+        try { errorCallback(error); } catch (callbackError) { reportFailure(feature + ':errorCallback', callbackError); }
+      }
+    });
+  } catch (error) { reportFailure(feature + ':register', error); throw error; }
+}
+
 function diagnosticsPanelHtml() {
   const rows = readDiagnostics();
   const latest = rows.slice(0, 5).map(r => `<li><strong>${esc(r.feature)}</strong> · ${esc(r.message)}<small>${esc(r.at)}${r.cause && r.cause !== r.message ? ' · cause: ' + esc(r.cause) : ''}</small></li>`).join('');
@@ -221,9 +280,19 @@ function renderStatusStrip() {
     if (powerMeta) powerMeta.textContent = '';
     return;
   }
-  if (power) { power.disabled = false; power.value = ['normal','saver','ultra'].includes(d.powerMode) ? d.powerMode : 'normal'; }
-  const powerBy = d.powerModeChangedBy === 'phone' ? 'the phone' : 'the dashboard';
-  if (powerMeta) powerMeta.textContent = `Power mode: ${powerModeLabel(d.powerMode)} · Last changed from ${powerBy}, ${ago(Number(d.powerModeChangedAt) || 0)}${d.powerModeChangedBy === 'phone' ? ' · This phone changed its battery policy.' : ''}`;
+  const pm = powerModeData(d), pmValue = POWER_MODES.includes(pm.mode) ? pm.mode : 'normal';
+  if (power) { power.disabled = false; power.value = pmValue; }
+  const powerBy = String(pm.by || '').startsWith('phone:') ? 'this phone' : String(pm.by || '').replace(/^web:/, '') || 'the dashboard';
+  if (powerMeta) {
+    const rev = Number(pm.rev) || 0;
+    const delivery = d.powerModeDelivery && Number(d.powerModeDelivery.rev) === rev ? Number(d.powerModeDelivery.at) || 0 : 0;
+    const applied = d.powerModeApplied && Number(d.powerModeApplied.rev) === rev ? Number(d.powerModeApplied.at) || 0 : 0;
+    const dashboardChange = String(pm.by || '').startsWith('web:');
+    const when = value => value ? new Date(value).toLocaleTimeString() : 'pending';
+    const deliveredText = delivery ? when(delivery) : dashboardChange ? 'pending' : 'not needed (phone change)';
+    const appliedText = applied ? when(applied) : dashboardChange ? 'pending' : when(Number(pm.at) || 0);
+    powerMeta.innerHTML = `Power mode: ${esc(powerModeLabel(pmValue))} · rev ${rev} · Saved ${esc(when(Number(pm.at) || 0))} · FCM accepted ${esc(deliveredText)} · Applied ${esc(appliedText)} · by ${esc(powerBy)}`;
+  }
   const last = d.last || {}, st = devStatus(d), ageMin = d.lastSeen ? (Date.now() - d.lastSeen) / 60000 : Infinity;
   const threshold = Math.max(1, Number((d.alerts || {}).offlineMin) || 120);
   const cls = ageMin > threshold * 3 ? 'stalled' : ageMin > threshold ? 'late' : (st.k === 'live' ? 'live' : '');
@@ -419,6 +488,7 @@ function notesView() {
     '<select id="napp"></select></div>' +
     `<input id="nsearch" type="search" placeholder="Search app, title or text" value="${esc(nQ)}">` +
     `<label class="sw group-toggle"><input type="checkbox" id="ngroup" ${nGroupByApp ? 'checked' : ''}><span class="knob"></span><span>Group by app</span></label>` +
+    `<label class="sw group-toggle"><input type="checkbox" id="npinwatch" ${nPinWatch ? 'checked' : ''}><span class="knob"></span><span>Pin watched matches at top</span></label>` +
     '<div class="subtabs" id="nchips"></div>') + '<div id="nlist"></div>');
   const redraw = () => { nLimit = 200; drawNotes(); };
   $('#nmode').onchange = e => { nMode = e.target.value; redraw(); };
@@ -430,6 +500,7 @@ function notesView() {
   $('#napp').onchange = e => { nApp = e.target.value; redraw(); };
   $('#nsearch').oninput = e => { nQ = e.target.value; redraw(); };
   $('#ngroup').onchange = e => { nGroupByApp = e.target.checked; redraw(); };
+  $('#npinwatch').onchange = e => { nPinWatch = e.target.checked; redraw(); };
   $('#nchips').onclick = e => { const b = e.target.closest('button'); if (b) { nApp = b.dataset.a; redraw(); } };
   $('#nlist').onclick = e => { if (e.target.id === 'nmore') { nLimit += 200; drawNotes(); } };
   drawNotes();
@@ -451,13 +522,13 @@ function drawNotes() {
   const list = inScope.filter(r => (!nApp || (r.appName || r.package) === nApp) &&
     (!q || (String(r.appName || r.package) + ' ' + String(r.title) + ' ' + String(r.text)).toLowerCase().includes(q)));
   const tsv = r => n(r.timestamp), app = r => r.appName || r.package;
-  list.sort({
+  list.sort((a, b) => (nPinWatch ? Number((b.watchMatchCount || (b.watchRuleIds || []).length) > 0) - Number((a.watchMatchCount || (a.watchRuleIds || []).length) > 0) : 0) || ({
     time_desc: (a, b) => tsv(b) - tsv(a),
     time_asc: (a, b) => tsv(a) - tsv(b),
     date: (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : tsv(a) - tsv(b)),
     app: (a, b) => app(a).localeCompare(app(b)) || tsv(b) - tsv(a),
     appcount: (a, b) => counts[app(b)] - counts[app(a)] || app(a).localeCompare(app(b)) || tsv(b) - tsv(a)
-  }[nSort]);
+  }[nSort])(a, b));
   if (!list.length) { $('#nlist').innerHTML = empty('No notifications captured yet — turn on notification capture and Notification access in the phone app’s Settings.'); return; }
   const mark = value => { const raw = String(value || ''); if (!q) return esc(raw); const safe = esc(raw), needle = esc(q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); return safe.replace(new RegExp('(' + needle + ')', 'ig'), '<mark>$1</mark>'); };
   const visibleList = list.slice(0, nLimit);
@@ -483,7 +554,9 @@ function drawNotes() {
     else head = String(r.time).slice(0, 2) + ':00';
     if (head !== lastHead) { html += `<div class="month">${esc(head)}</div>`; lastHead = head; }
     const when = String(r.time).slice(0, 5) + ((nMode === 'week' || nGroupByApp) ? ' · ' + String(r.date).slice(5) : '');
-    html += `<div class="nrow"><div class="d">${esc(when)}</div><div><div class="a">${mark(app(r))}` +
+    const watched = Number(r.watchMatchCount || (r.watchRuleIds || []).length) > 0;
+    html += `<div class="nrow${watched ? ' watched' : ''}"><div class="d">${esc(when)}</div><div><div class="a">${mark(app(r))}` +
+      (watched ? '<span class="watch-match-badge">★ Watchlist match</span>' : '') +
       (r.category ? `<span class="chip">${esc(r.category)}</span>` : '') + (multi() ? `<span class="chip">${esc(devName(r.deviceId))}</span>` : '') + '</div>' +
       (r.title ? `<div>${mark(r.title)}</div>` : '') + (r.text ? `<div class="m x">${mark(r.text)}</div>` : '') + '</div></div>';
   });
@@ -541,10 +614,39 @@ const noPhones = () => registeredOwner
   : panel('<h3>No shared phones yet</h3><p class="hint">Open the Android app, tap <b>Grant temporary access (QR / PIN)</b>, then scan its QR code above or choose <b>Pair with PIN</b>.</p>');
 
 function renderBanner() {
-  const el = $('#banner'); if (!el) return;
-  const frozen = scope().map(id => devices[id]).filter(isFrozen);
-  el.innerHTML = frozen.map(d => `<div class="note frozen">❄ <b>${esc(d.name)}</b> is frozen. ${esc(devStatus(d).t)}. Nothing new is collected and remote control is off until it is resumed in the phone app` +
-    (d.frozenUntil ? ' (or the timer ends).' : '.') + ' When it resumes, usage from the frozen period is filled in automatically.</div>').join('');
+  const el = $('#banner'); if (el) {
+    const frozen = scope().map(id => devices[id]).filter(isFrozen);
+    el.innerHTML = frozen.map(d => `<div class="note frozen">❄ <b>${esc(d.name)}</b> is frozen. ${esc(devStatus(d).t)}. Nothing new is collected and remote control is off until it is resumed in the phone app` +
+      (d.frozenUntil ? ' (or the timer ends).' : '.') + ' When it resumes, usage from the frozen period is filled in automatically.</div>').join('');
+  }
+  const live = $('#live-status-banner'); if (!live) return;
+  const id = primary(), row = id ? liveStatuses[id] : null;
+  if (!row || !row.state) { live.hidden = true; live.textContent = ''; return; }
+  const at = Number(row.updatedAt || row.since || 0), stale = !at || Date.now() - at > 10 * 60_000;
+  const labels = { walking: 'Walking', running: 'Running', cycling: 'Cycling', in_vehicle: 'In vehicle', driving: 'In vehicle', still: 'Still', chatting: 'Chatting', sleeping: 'Sleeping', charging: 'Charging', idle: 'Still' };
+  const state = labels[row.state] || String(row.state).replace(/_/g, ' ');
+  const ev = row.lastEvent || {};
+  const notification = row.lastNotification || {};
+  const notificationAt = Number(notification.at || 0);
+  const flash = notificationAt > 0 && Date.now() - notificationAt < 60_000;
+  const events = Array.isArray(row.events) ? row.events.slice(-10).reverse() : [];
+  const eventHtml = events.length ? `<details class="live-status-timeline"><summary>Recent timeline (${events.length})</summary><ol>${events.map(item => {
+    const time = Number(item.at || 0), label = labels[item.state] || String(item.state || 'Activity').replace(/_/g, ' ');
+    return `<li><time>${esc(time ? new Date(time).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) : '—')}</time><span>${esc(label)}</span>${item.app ? `<small>${esc(item.app)}</small>` : ''}</li>`;
+  }).join('')}</ol></details>` : '';
+  const collapsed = store_.get('live_status_collapsed') === '1';
+  live.hidden = false;
+  live.className = 'live-status-banner' + (stale ? ' stale' : '');
+  live.innerHTML = `<div class="live-status-head"><div class="live-status-main"><span class="live-status-kicker">Right now · phone estimate</span><b>${esc(devName(id))}: ${esc(state)}</b><span>${stale ? 'Stale · offline or battery saver may have stopped the app · last updated ' + esc(ago(at)) : 'Updated ' + esc(ago(at))}</span></div><button id="live-status-toggle" type="button" aria-expanded="${!collapsed}">${collapsed ? 'Show details' : 'Hide details'}</button></div>` +
+    (flash ? `<div class="live-status-notification${notification.watched ? ' watched' : ''}"><strong>${notification.watched ? '★ Watchlist match · ' : 'New notification · '}${esc(notification.app || 'App')}</strong><span>${esc(notification.title || 'Notification received')}</span></div>` : '') +
+    `<div class="live-status-body"${collapsed ? ' hidden' : ''}>` +
+    (Number.isFinite(Number(row.confidence)) ? `<span class="live-status-confidence">Confidence ${Math.round(Number(row.confidence) * 100)}%</span>` : '') +
+    (row.app ? `<span>· ${esc(row.app)}</span>` : '') + (ev.label ? `<span>· ${esc(ev.label)} ${esc(ago(Number(ev.at) || at))}</span>` : '') + eventHtml + '</div>';
+  $('#live-status-toggle').onclick = () => {
+    const next = store_.get('live_status_collapsed') !== '1';
+    store_.set('live_status_collapsed', next ? '1' : '0');
+    renderBanner();
+  };
 }
 
 /* ---------- overview ---------- */
@@ -689,22 +791,28 @@ function drawTimeline() {
 }
 
 /* ---------- remote control ---------- */
-const STATUS_CLS = { done: 'st-done', failed: 'st-failed', pending: 'st-pending', expired: 'st-failed' };
+const STATUS_CLS = { queued: 'st-pending', pushed: 'st-pending', pending: 'st-pending', received: 'st-pending', running: 'st-pending', done: 'st-done', failed: 'st-failed', expired: 'st-failed' };
+const POWER_MODES = ['normal', 'saver', 'ultra'];
+function powerModeData(d) { const raw = d?.powerMode; return raw && typeof raw === 'object' ? raw : { mode: raw || 'normal', rev: 0, by: d?.powerModeChangedBy || 'web:legacy', at: d?.powerModeChangedAt || 0 }; }
+function devicePowerMode(d) { const mode = powerModeData(d).mode; return POWER_MODES.includes(mode) ? mode : 'normal'; }
 function cstat(t, cls) {
   const el = $('#cstatus'); if (!el) { msg(t); return; }
   el.innerHTML = cls ? `<span class="pill pill-${cls}">${esc(t)}</span>` : esc(t);
 }
 function drawAudit(list) {
   const el = $('#audit'); if (!el) return;
-  el.innerHTML = table(['Time', 'Command', 'Details', 'Status', 'Result'], (list || []).map(c => [
-    stamp(c.createdAt), esc(c.type), esc(String(c.params || '').replace(/[{}"]/g, '')),
-    `<span class="${STATUS_CLS[c.status] || ''}">${esc(c.status)}</span>`,
-    esc(c.result || '—')]));
+  const rows = (list || []).slice(0, 20).map(c => [
+    stamp(c.createdAt), esc(c.type), esc(String(c.params || '').replace(/[{}"]/g, '').slice(0, 100)),
+    `<span class="${STATUS_CLS[c.status] || ''}">${esc(c.status || 'unknown')}</span>`,
+    `Pushed ${c.pushedAt ? esc(stamp(c.pushedAt)) : '—'}<br>Received ${c.receivedAt ? esc(stamp(c.receivedAt)) : '—'}<br>Running ${c.runningAt ? esc(stamp(c.runningAt)) : '—'}<br>Done ${c.completedAt ? esc(stamp(c.completedAt)) : '—'}`,
+    esc(c.errorCode ? `${c.errorCode}: ${c.errorMessage || c.result || ''}` : (c.result || '—'))
+  ]);
+  el.innerHTML = table(['Created', 'Command', 'Parameters', 'Stage', 'Stage times', 'Result / error'], rows);
 }
 function stopAudit() { if (auditUnsub) { auditUnsub(); auditUnsub = null; } }
 function startAudit() {
-  stopAudit(); if (!ctl) return;
-  auditUnsub = onSnapshot(query(collection(db, 'devices', ctl, 'commands'), orderBy('createdAt', 'desc'), limit(30)), s => drawAudit(s.docs.map(d => ({ id: d.id, ...d.data() }))));
+  stopAudit(); if (!ctl || !db) return;
+  auditUnsub = onSnapshotGuarded(query(collection(db, 'devices', ctl, 'commands'), orderBy('createdAt', 'desc'), limit(20)), s => drawAudit(s.docs.map(d => ({ id: d.id, ...d.data() }))), undefined, 'startAudit:' + ctl);
 }
 /** Runs a command: Cloud Function validates and pushes it, then we watch the command document until the phone reports back. */
 async function sendCmd(type, params, label, btn) {
@@ -722,11 +830,12 @@ async function sendCmd(type, params, label, btn) {
   return await new Promise(resolve => {
     let finished = false, stop = null, timer = null;
     const end = (text, ok, c) => { if (finished) return; finished = true; if (stop) stop(); clearTimeout(timer); cstat(text, ok ? 'ok' : 'bad'); if (btn) btn.disabled = false; resolve(c); };
-    stop = onSnapshot(doc(db, 'devices', id, 'commands', r.id), snap => {
-      const c = snap.data(); if (!c || c.status === 'pending') return;
-      end(`${label}: ${c.status}${c.result ? ' — ' + c.result : ''}`, c.status === 'done', c);
-    });
-    timer = setTimeout(() => end(`${label}: no reply yet (commands expire after 2 minutes)`, false, null), 130000);
+    stop = onSnapshotGuarded(doc(db, 'devices', id, 'commands', r.id), snap => {
+      const c = snap.data(); if (!c) return;
+      if (['done', 'failed', 'expired'].includes(c.status)) { end(`${label}: ${c.status}${c.errorCode ? ' · ' + c.errorCode : ''}${c.errorMessage || c.result ? ' — ' + (c.errorMessage || c.result) : ''}`, c.status === 'done', c); }
+      else cstat(`${label}: ${c.status}${c.receivedAt ? ' · received ' + stamp(c.receivedAt) : ''}${c.runningAt ? ' · running ' + stamp(c.runningAt) : ''}`, 'run');
+    }, error => end(`${label}: command status listener failed: ${error.message}`, false, null), 'sendCmd:' + type + ':' + id);
+    timer = setTimeout(() => end(`${label}: no terminal reply after 10 minutes. The command document remains in the Command log for diagnosis.`, false, null), 610000);
   });
 }
 
@@ -735,6 +844,35 @@ async function sendCmd(type, params, label, btn) {
 function newRelayId() {
   if (globalThis.crypto?.randomUUID) return crypto.randomUUID().replace(/-/g, '');
   return 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'.replace(/[x]/g, () => Math.floor(Math.random() * 16).toString(16));
+}
+function photoFailureHint(error) {
+  const code = String(error && error.code || '');
+  if (code.includes('failed-precondition')) return 'Firestore needs the photo index (batchId + expiresAt). Deploy firebase/firestore.indexes.json or open the create-index link shown in the browser console.';
+  if (code.includes('permission-denied')) return 'Firestore denied this photo read. Deploy the latest firestore.rules and confirm this signed-in account is the registered owner or is explicitly shared on this device.';
+  return '';
+}
+function photoStatusWarning(d) {
+  if (!d) return '';
+  const problems = [];
+  if (d.photosEnabled === false) problems.push('the Photos switch is OFF on the phone (Settings → Remote control commands → Photos)');
+  if (d.photoAccess === 'none') problems.push('gallery permission is not granted on the phone');
+  if (d.photoAccess === 'partial') problems.push('Android is limited to “selected photos” on the phone, so only those can appear');
+  return problems.length ? `<p class="warn" id="photos-status">Photos may not load: ${problems.join('; ')}. Status is from the phone’s last sync.</p>` : '';
+}
+function expectedPreviewCount(text) {
+  const m = /sent (\d+)(?: of \d+)? previews/.exec(String(text || ''));
+  return m ? Number(m[1]) : null;
+}
+/** The phone said it uploaded N previews; confirm they actually reached this browser, and say why if not. */
+async function verifyPhotoDelivery(batchId, resultText) {
+  const expected = expectedPreviewCount(resultText);
+  if (!expected) return;
+  const arrived = () => [...photoItems.keys()].filter(k => k.startsWith(batchId + '/')).length;
+  const deadline = Date.now() + 10000;
+  while (arrived() < expected && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 500));
+  if (arrived() < expected) {
+    reportFailure('photoPreviewDelivery', new Error(`The phone reported ${expected} preview(s) but only ${arrived()} reached this browser. Check that the latest firestore.rules and firestore.indexes.json are deployed, that no listener error was shown, and that both clocks are correct.`));
+  }
 }
 function rememberPhotoPath(deviceId, collectionName, docId) {
   photoDocPaths.add(`${deviceId}/${collectionName}/${docId}`);
@@ -750,6 +888,7 @@ function renderPhotoItems() {
       const time = Number(p.dateTakenMs) > 0 ? new Date(Number(p.dateTakenMs)).toLocaleString() : new Date(Number(p.dateAddedSec) * 1000).toLocaleString();
       return `<button class="photo-tile" data-photo-asset="${esc(p.assetId)}" aria-label="Open photo ${i + 1}, ${esc(time)}"><img loading="lazy" alt="Phone photo ${i + 1}" src="data:image/jpeg;base64,${p.imageBase64}"><small>${esc(time)}</small></button>`;
     }).join('');
+    host.querySelectorAll('img').forEach((im, i) => im.addEventListener('error', () => reportFailure('photoPreviewDecode', new Error(`Preview ${i + 1} could not be displayed; the phone sent unreadable image data.`)), { once: true }));
   } else {
     host.innerHTML = '<p class="empty">No photos have arrived yet. Check that Photos is enabled on the phone and gallery permission is granted.</p>';
   }
@@ -787,11 +926,42 @@ async function cleanupPhotos() {
   const grid = $('#photos-grid'); if (grid) grid.innerHTML = '';
   const next = $('#photos-next'); if (next) next.disabled = true;
 }
+/** Photo query listener: reattach exactly once after refreshing the signed-in user's Firebase ID token. */
+function onPhotoSnapshotWithAuthRetry(reference, next, onFinalError, label) {
+  let stopped = false, retried = false, currentUnsub = null;
+  const path = reference?.path || 'unknown path';
+  const stop = () => { stopped = true; if (currentUnsub) { currentUnsub(); currentUnsub = null; } };
+  const attach = () => {
+    if (stopped || !auth?.currentUser || !user) return;
+    currentUnsub = onSnapshot(reference, snap => {
+      try { next(snap); } catch (e) { reportFailure(label, e); }
+    }, async error => {
+      if (!stopped && !retried && (error?.code === 'permission-denied' || /permission/i.test(error?.message || ''))) {
+        retried = true;
+        try {
+          await auth.currentUser.getIdToken(true);
+          if (!stopped) { if (currentUnsub) currentUnsub(); currentUnsub = null; attach(); }
+          return;
+        } catch (refreshError) {
+          reportFailure(label + ':token-refresh', refreshError, { notify: false });
+        }
+      }
+      if (!stopped) {
+        const detail = `${label}: Firestore listener failed at ${path}: ${error?.code || 'unknown'} — ${error?.message || error}. Token refresh ${retried ? 'was attempted once' : 'was not needed'}.`;
+        reportFailure(label + ':' + path, new Error(detail), { notify: false });
+        if (typeof onFinalError === 'function') onFinalError(new Error(detail));
+      }
+    });
+  };
+  attach();
+  return stop;
+}
+
 function watchPhotoBatch(deviceId, batchId) {
   photoBatchRefs.push({ deviceId, batchId });
   const q = query(collection(db, 'devices', deviceId, 'photo_previews'),
     where('batchId', '==', batchId), where('expiresAt', '>', Timestamp.fromMillis(Date.now() + 30000)));
-  const stop = onSnapshot(q, snap => {
+  const stop = onPhotoSnapshotWithAuthRetry(q, snap => {
     snap.docs.forEach(s => {
       const p = s.data();
       rememberPhotoPath(deviceId, 'photo_previews', s.id);
@@ -800,7 +970,7 @@ function watchPhotoBatch(deviceId, batchId) {
       }
     });
     renderPhotoItems();
-  }, error => toast('Photo preview listener stopped: ' + error.message, 'error'));
+  }, error => toast('Photo preview listener stopped: ' + error.message + (photoFailureHint(error) ? ' — ' + photoFailureHint(error) : ''), 'error'), 'watchPhotoBatch:' + deviceId);
   photoBatchUnsubs.push(stop);
 }
 async function loadPhotoPage() {
@@ -811,11 +981,12 @@ async function loadPhotoPage() {
   const batchId = newRelayId();
   photoBusy = true; const load = $('#photos-load'), next = $('#photos-next');
   if (load) load.disabled = true; if (next) next.disabled = true;
-  watchPhotoBatch(id, batchId);
   const params = { batchId, cursorTime: photoCursor?.cursorTime || 0, cursorId: photoCursor?.cursorId || 0 };
   try {
+    watchPhotoBatch(id, batchId);
     const result = await sendCmd('photos_list', params, 'Load photos', load);
-    if (!result || result.status !== 'done') toast(result?.result || 'The phone did not return the photo batch. Check its Photos switch and permission.', 'error');
+    if (!result || result.status !== 'done') toast(result?.result || 'The phone did not return the photo batch. Check that it is online, its Photos switch is ON and gallery permission is granted.', 'error');
+    else await verifyPhotoDelivery(batchId, result.result);
   } finally {
     photoBusy = false;
     if (load) load.disabled = false;
@@ -831,15 +1002,20 @@ async function openFullPhoto(assetId) {
   const imgWrap = $('#photos-full'), img = $('#photos-full-image');
   if (imgWrap) imgWrap.hidden = false;
   if (img) img.alt = 'Temporary phone photo';
-  photoFullUnsub = onSnapshot(doc(db, 'devices', id, 'photo_full', fullId), snap => {
+  let fullShown = false;
+  if (img) img.addEventListener('error', () => { if (img.getAttribute('src')) reportFailure('photoFullDecode', new Error('The full photo could not be displayed; the phone sent unreadable image data.')); }, { once: true });
+  photoFullUnsub = onPhotoSnapshotWithAuthRetry(doc(db, 'devices', id, 'photo_full', fullId), snap => {
     if (!snap.exists()) return;
     const p = snap.data();
     if (p.mimeType === 'image/jpeg' && p.imageBase64 && Number(p.expiresAt?.toMillis?.() || 0) > Date.now() && img) {
-      img.src = `data:image/jpeg;base64,${p.imageBase64}`;
+      img.src = `data:image/jpeg;base64,${p.imageBase64}`; fullShown = true;
     }
-  }, error => toast('Full-image listener stopped: ' + error.message, 'error'));
+  }, error => toast('Full-image listener stopped: ' + error.message + (photoFailureHint(error) ? ' — ' + photoFailureHint(error) : ''), 'error'), 'openFullPhoto:' + id);
   const result = await sendCmd('photos_full', { fullId, assetId: String(assetId) }, 'Open photo');
-  if (!result || result.status !== 'done') toast(result?.result || 'The phone could not send this photo.', 'error');
+  if (!result || result.status !== 'done') { toast(result?.result || 'The phone could not send this photo.', 'error'); return; }
+  const deadline = Date.now() + 10000;
+  while (!fullShown && photoFullPath === path && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 500));
+  if (!fullShown && photoFullPath === path) reportFailure('photoFullDelivery', new Error('The phone reported sending the full photo, but it did not reach this browser. Check that the latest firestore.rules are deployed and that no listener error was shown.'));
 }
 function photosView() {
   const ids = Object.keys(devices);
@@ -848,9 +1024,11 @@ function photosView() {
   const d = devices[photosDeviceId], frozen = isFrozen(d);
   setView(panel('<h3>Phone gallery</h3>' + sel_('photos-device', ids.map(id => [id, devices[id].name || 'Phone']), photosDeviceId) +
     `<p class="hint">Only photos visible under this phone’s granted Android gallery permission can be shown. The phone must be online and the Photos switch must be enabled in its Settings.</p>` +
+    photoStatusWarning(d) +
     '<p class="warn">Temporary relay only: the app does not save these images to permanent storage. Once shown, however, the browser or operating system could be used to save or screenshot a displayed photo; this app cannot prevent that.</p>' +
     '<p id="cstatus" class="statline"></p><div class="actions"><button id="photos-load" class="primary"' + (frozen ? ' disabled' : '') + '>Load photos</button><button id="photos-next"' + (frozen || !photoCursor ? ' disabled' : '') + '>Load next 10</button><button id="photos-clear">Clear previews</button></div>') +
     panel('<h3>Recent photos</h3><div id="photos-grid" class="photo-grid"></div>') +
+    panel('<h3>Command log</h3><div id="audit"></div>') +
     '<div id="photos-full" class="photo-viewer" hidden><div class="photo-viewer-head"><b>Temporary full image</b><button id="photos-full-close" aria-label="Close photo">Close</button></div><img id="photos-full-image" alt="Temporary phone photo"></div>');
   $('#photos-device').onchange = async e => {
     await cleanupPhotos(); photosDeviceId = e.target.value; photosView();
@@ -859,6 +1037,7 @@ function photosView() {
   $('#photos-next').onclick = () => loadPhotoPage();
   $('#photos-clear').onclick = async () => { await cleanupPhotos(); toast('Temporary photo previews deleted.'); };
   $('#photos-grid').onclick = e => { const b = e.target.closest('[data-photo-asset]'); if (b) openFullPhoto(b.dataset.photoAsset); };
+  ctl = photosDeviceId || primary(); startAudit();
   $('#photos-full-close').onclick = () => cleanupFullPhoto();
   renderPhotoItems();
 }
@@ -893,7 +1072,7 @@ function remoteView() {
       btn('ring', 'Ring') + btn('ring_stop', 'Stop ring') + btn('flashlight_on', 'Flashlight on') + btn('flashlight_off', 'Flashlight off') +
       btn('dnd_on', 'Do Not Disturb on') + btn('dnd_off', 'Do Not Disturb off') + btn('lock_screen', 'Lock screen') +
       btn('bluetooth_on', 'Bluetooth on') + btn('bluetooth_off', 'Bluetooth off') +
-      '</div><p class="hint" style="margin-top:10px">Each command can be switched off in the phone’s settings and expires after 2 minutes. ' +
+      '</div><p class="hint" style="margin-top:10px">Each command can be switched off in the phone’s settings. Commands remain valid for up to 10 minutes and report queued, pushed, received, running and terminal stages. ' +
       'The Activity Tracker icon stays visible, and its tracking notification cannot be hidden or remotely disabled.</p>') +
     panel('<h3>Volume</h3><p class="hint">Levels are percentages of each Android audio stream. Changing silent or vibrate mode requires Do Not Disturb access on the phone.</p>' +
       '<div class="volume-grid">' + ['media','ring','alarm','notification','call'].map(ch => { const v = n((d.volume || {})[ch]); return `<div class="volume-item"><label>${ch[0].toUpperCase()+ch.slice(1)} <b id="vol-${ch}-value">${v}%</b></label><input type="range" min="0" max="100" value="${v}" id="vol-${ch}" ${frozen ? 'disabled' : ''}><button data-volume="${ch}" ${frozen ? 'disabled' : ''}>Apply</button></div>`; }).join('') + '</div>' +
@@ -926,6 +1105,75 @@ function remoteView() {
   startAudit();
 }
 
+/* ---------- owner-only device data deletion ---------- */
+const DEVICE_SUBCOLLECTIONS = ['samples','rollup_hour','usage','usage_hourly','screen','calendar','notifications','locations_daily','activity_daily','places','geofence_events','geofences','phone_alerts','commands','photo_previews','photo_full','shares','watchRules','watchCandidates','liveStatus','pinResetRequests'];
+let pendingDeleteDeviceId = '';
+function updateDeleteSelectedButton() {
+  const b = $('#delete-selected-device'); if (!b) return;
+  const id = primary(), d = id ? devices[id] : null;
+  const live = !!d && devStatus(d).k === 'live';
+  b.hidden = !registeredOwner || !d || live;
+  b.title = live ? 'This phone is live and may immediately re-create its device document when it syncs.' : 'Delete this device data only.';
+}
+function openDeleteDeviceDialog(id) {
+  if (!registeredOwner || !devices[id]) return toast('Only the registered owner can delete a device.', 'error');
+  const d = devices[id], live = devStatus(d).k === 'live';
+  if (live) return toast('This device is live and may immediately re-register. Pause it or delete it while offline.', 'warning');
+  pendingDeleteDeviceId = id;
+  $('#delete-device-name').value = '';
+  $('#delete-device-msg').textContent = '';
+  $('#delete-device-warning').textContent = `Target: ${d.name || id}. Last seen ${ago(d.lastSeen)}. This cannot be undone.`;
+  $('#delete-device-dialog').showModal();
+  $('#delete-device-name').focus();
+}
+async function deleteDeviceData(id, expectedName) {
+  if (!registeredOwner) throw new Error('Only the registered owner can delete device data.');
+  const device = devices[id]; if (!device) throw new Error('Selected device no longer exists.');
+  if (String(expectedName).trim() !== String(device.name || '').trim()) throw new Error('The typed device name does not match exactly.');
+  if (devStatus(device).k === 'live') throw new Error('Device is currently live; deleting it risks immediate re-registration.');
+  // Remove each subcollection before the parent document so rules can still verify device ownership.
+  for (const name of DEVICE_SUBCOLLECTIONS) {
+    let snap;
+    do {
+      snap = await getDocs(query(collection(db, 'devices', id, name), limit(450)));
+      if (!snap.empty) {
+        const batch = writeBatch(db);
+        snap.docs.forEach(item => batch.delete(item.ref));
+        let completed = false, lastError;
+        for (let attempt = 0; attempt < 3 && !completed; attempt++) {
+          try { await batch.commit(); completed = true; }
+          catch (error) { lastError = error; if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 300 * (attempt + 1))); }
+        }
+        if (!completed) throw new Error(`Could not delete ${name} documents for ${id}: ${lastError?.message || 'unknown batch failure'}`);
+      }
+    } while (snap.size === 450);
+  }
+  await deleteDoc(doc(db, 'devices', id));
+  delete devices[id];
+  if (sel === id) sel = 'all';
+  if (ctl === id) ctl = '';
+  stopAudit();
+  await cleanupPhotos();
+  fillSelect();
+  await load(true); render();
+  return true;
+}
+function bindDeleteDeviceControls() {
+  const headerButton = $('#delete-selected-device');
+  if (headerButton) headerButton.onclick = () => { const id = primary(); if (id) openDeleteDeviceDialog(id); };
+  const cancel = $('#delete-device-cancel'), confirm = $('#delete-device-confirm');
+  if (cancel) cancel.onclick = () => $('#delete-device-dialog').close();
+  if (confirm) confirm.onclick = async () => {
+    const id = pendingDeleteDeviceId, d = devices[id]; if (!id || !d) return;
+    confirm.disabled = true; $('#delete-device-msg').textContent = 'Deleting device-scoped collections…';
+    try {
+      await deleteDeviceData(id, $('#delete-device-name').value);
+      $('#delete-device-dialog').close(); toast('Device data deleted. The phone may re-register if it syncs again.', 'success');
+    } catch (error) { reportFailure('deleteDeviceData:' + id, error, { notify: false }); $('#delete-device-msg').textContent = error.message; }
+    finally { confirm.disabled = false; }
+  };
+}
+
 /* ---------- phones & alerts ---------- */
 async function phonesView() {
   const ids = Object.keys(devices);
@@ -939,9 +1187,16 @@ async function phonesView() {
         shareRows = shareSnap.docs.map(x => ({ uid: x.id, ...x.data() }));
       } catch (e) { reportFailure('loadSharedAccess:' + id, e, { notify: false }); console.warn('Could not load shared access for', id, e); }
       const rows = shareRows.length ? shareRows.map(x => `<div class="nbar share-row"><div><b>${esc(x.email || 'Google account')}</b><div class="hint">${esc(String(x.method || ''))} · ${x.pairedAt ? esc(new Date(Number(x.pairedAt)).toLocaleString()) : 'date unavailable'}</div></div><button class="danger" data-share-remove-device="${esc(id)}" data-share-remove-uid="${esc(x.uid)}">Remove access</button></div>`).join('') : '<p class="empty">No shared users have access to this device.</p>';
-      accessPanel = panel(`<h4>Shared access</h4><p class="hint">${shareRows.length} of ${maxSharedUsers} slots used</p>${rows}`);
+      let resetRows = [];
+      try {
+        const resetSnap = await getDocs(query(collection(db, 'devices', id, 'pinResetRequests'), orderBy('createdAt', 'desc'), limit(10)));
+        resetRows = resetSnap.docs.map(x => ({ id: x.id, ...x.data() })).filter(x => x.status === 'pending').slice(0, 5);
+      } catch (e) { reportFailure('loadPinResetRequests:' + id, e, { notify: false }); }
+      const resetPanel = resetRows.length ? '<h4>PIN recovery requests</h4><p class="hint">A phone user requested a PIN reset. Approval allows that phone to choose a new local PIN; it does not reveal the old PIN.</p>' + resetRows.map(r => `<div class="nbar"><div><b>Request pending</b><div class="hint">${r.createdAt?.toDate ? esc(r.createdAt.toDate().toLocaleString()) : 'Time unavailable'} · expires after 15 minutes</div></div><button class="danger" data-pin-reset-approve="${esc(r.id)}" data-pin-reset-device="${esc(id)}">Approve PIN reset</button></div>`).join('') : '';
+      accessPanel = panel(`<h4>Shared access</h4><p class="hint">${shareRows.length} of ${maxSharedUsers} slots used</p>${rows}${resetPanel}`);
     }
     return panel(`<h3><span class="dot dot-${st.k}"></span> ${esc(d.name)} <span class="hint">${esc(d.model || '')}</span></h3>` +
+      (registeredOwner && st.k !== 'live' ? `<button class="danger" data-delete-device="${esc(id)}">Delete device data</button>` : (registeredOwner ? '<p class="hint">Delete hidden while this phone is live to reduce immediate re-registration risk.</p>' : '')) +
       `<p class="hint">${esc(st.t)} · app ${esc(d.appVersion || '?')} · data schema v${esc(d.schemaVersion ?? '?')}${d.pairedAt ? ' · originally paired ' + new Date(d.pairedAt).toLocaleDateString() : ''}</p>` +
       `<div class="nbar"><input type="text" data-name="${id}" value="${esc(d.name)}" maxlength="40" aria-label="Phone name"><button data-savename="${id}">Rename</button></div>` +
       `<div class="nbar"><label class="inl">E-mail me when battery ≤ <input type="number" min="0" max="90" data-low="${id}" value="${a.lowBattery}"> % (0 = off)</label>` +
@@ -956,6 +1211,8 @@ async function phonesView() {
       '<div class="nbar"><button id="savemail">Save</button><button id="testmail">Send test e-mail</button><span id="mailst" class="hint"></span></div>')
     : panel('<h3>Gmail alerts</h3><p class="hint">A test alert is sent to the Google account currently signed in. Device-wide alert preferences are managed by registered owners.</p><button id="testmail">Send test e-mail</button>');
   setView(cards + alertsPanel);
+  $('#view').querySelectorAll('[data-delete-device]').forEach(b => b.onclick = () => openDeleteDeviceDialog(b.dataset.deleteDevice));
+  bindDeleteDeviceControls();
   if (registeredOwner) {
     try {
       const u = await getDoc(doc(db, 'users', user.uid));
@@ -973,7 +1230,7 @@ async function phonesView() {
     } catch (e) { reportFailure('loadPairingHistory', e, { notify: false }); /* pairing history is supplementary */ }
   }
   $('#testmail').onclick = async () => {
-    try { const r = await api('testAlert'); toast('Test alert sent to ' + r.to, 'success'); }
+    try { const r = await api('testAlert'); if (r.sent === false) { toast('Test alert could not be sent. Check Apps Script Executions for the MailApp error.', 'error'); return; } toast('Test alert sent to ' + r.to, 'success'); }
     catch (e) { reportFailure('loadPhone', e, { notify: false }); msg(e.message); }
   };
   if ($('#savemail')) $('#savemail').onclick = async () => {
@@ -986,6 +1243,17 @@ async function phonesView() {
     try {
       if (t.dataset.savename) { const nm = v('data-name').value.trim(); if (nm) await updateDoc(doc(db, 'devices', t.dataset.savename), { name: nm }); toast('Renamed. The phone adopts the new name on its next sync.', 'success'); }
       else if (t.dataset.savealerts) { const id = t.dataset.savealerts; await updateDoc(doc(db, 'devices', id), { alerts: { lowBattery: Math.max(0, +document.querySelector(`[data-low="${id}"]`).value || 0), offlineMin: Math.max(0, +document.querySelector(`[data-off="${id}"]`).value || 0), leftBehindMinutes: Math.max(1, +document.querySelector(`[data-left="${id}"]`).value || 120) } }); toast('Alert settings saved.', 'success'); }
+      else if (t.dataset.pinResetApprove) {
+        if (!registeredOwner) throw new Error('Only the registered owner can approve PIN recovery.');
+        const deviceId = t.dataset.pinResetDevice, requestId = t.dataset.pinResetApprove;
+        const deviceName = devices[deviceId]?.name || deviceId;
+        if (!confirm(`Approve a new local settings PIN for ${deviceName}? The old PIN will remain secret and cannot be recovered.`)) return;
+        await updateDoc(doc(db, 'devices', deviceId, 'pinResetRequests', requestId), {
+          status: 'approved', approvedAt: Timestamp.now(), approvedByUid: user.uid
+        });
+        toast('PIN recovery approved. The phone can now set a new PIN.', 'success');
+        await phonesView();
+      }
       else if (t.dataset.shareRemoveUid) {
         if (!confirm('Remove this person’s access to the selected phone?')) return;
         await api('revokeShare', { deviceId: t.dataset.shareRemoveDevice, uid: t.dataset.shareRemoveUid });
@@ -1003,8 +1271,8 @@ function renderDrawer() {
   const unread = list.filter(r => n(r.timestamp) > seen).length;
   const b = $('#bellbadge'); b.textContent = unread > 99 ? '99+' : unread; b.hidden = open || !unread;
   if (open && list.length) store_.set(K.seen, String(n(list[0].timestamp)));
-  $('#drawerlist').innerHTML = list.length ? list.map(r => `<div class="nrow"><div class="d">${esc(String(r.time || '').slice(0, 5))}<br><span class="hint">${esc(String(r.date || '').slice(5))}</span></div><div><div class="a">${esc(r.appName || r.package)}` +
-    (multi() ? `<span class="chip">${esc(devName(r.deviceId))}</span>` : '') + '</div>' + (r.title ? `<div>${esc(r.title)}</div>` : '') + (r.text ? `<div class="m x">${esc(r.text)}</div>` : '') + '</div></div>').join('')
+  $('#drawerlist').innerHTML = list.length ? list.map(r => { const watched = Number(r.watchMatchCount || (r.watchRuleIds || []).length) > 0 || !!r.watch?.ruleId; return `<div class="nrow${watched ? ' watched' : ''}"><div class="d">${esc(String(r.time || '').slice(0, 5))}<br><span class="hint">${esc(String(r.date || '').slice(5))}</span></div><div><div class="a">${esc(r.appName || r.package)}` +
+    (watched ? '<span class="watch-match-badge">★ Watchlist match</span>' : '') + (multi() ? `<span class="chip">${esc(devName(r.deviceId))}</span>` : '') + '</div>' + (r.title ? `<div>${esc(r.title)}</div>` : '') + (r.text ? `<div class="m x">${esc(r.text)}</div>` : '') + '</div></div>'; }).join('')
     : '<p class="empty">No notifications yet. Grant notification access in the phone app’s Settings screen.</p>';
 }
 
@@ -1021,14 +1289,16 @@ async function loadHourly(id, daysBack) {
   s.hourly = snap.docs.map(d => d.data());
 }
 async function loadDevice(id) {
-  const s = (store[id] ||= {}), dref = doc(db, 'devices', id), cut = customStart || ymdAgo(30);
-  s.rawHours = Math.max(24, s.rawHours || 0); s.hourlyDays = Math.max(2, s.hourlyDays || 0);
-  const [u, sc, r] = await Promise.all([
-    getDocs(query(collection(dref, 'usage'), where('date', '>=', cut))),
-    getDocs(query(collection(dref, 'screen'), where('date', '>=', cut))),
-    getDocs(query(collection(dref, 'rollup_hour'), where('timestamp', '>=', Date.now() - 30 * 864e5)))]);
-  s.usage = u.docs.map(d => d.data()); s.screen = sc.docs.map(d => d.data()); s.rollup = r.docs.map(d => d.data());
-  await Promise.all([loadRaw(id, s.rawHours), loadHourly(id, s.hourlyDays)]);
+  try {
+    const s = (store[id] ||= {}), dref = doc(db, 'devices', id), cut = customStart || ymdAgo(30);
+    s.rawHours = Math.max(24, s.rawHours || 0); s.hourlyDays = Math.max(2, s.hourlyDays || 0);
+    const [u, sc, r] = await Promise.all([
+      getDocs(query(collection(dref, 'usage'), where('date', '>=', cut))),
+      getDocs(query(collection(dref, 'screen'), where('date', '>=', cut))),
+      getDocs(query(collection(dref, 'rollup_hour'), where('timestamp', '>=', Date.now() - 30 * 864e5)))]);
+    s.usage = u.docs.map(d => d.data()); s.screen = sc.docs.map(d => d.data()); s.rollup = r.docs.map(d => d.data());
+    await Promise.all([loadRaw(id, s.rawHours), loadHourly(id, s.hourlyDays)]);
+  } catch (error) { reportFailure('loadDevice:' + id, error, { notify: false }); throw error; }
 }
 function rebuild() {
   const out = { appUsage: [], screen: [], device: [], hourly: [] };
@@ -1087,10 +1357,10 @@ async function locationView() {
     if ($('#copyLatest')) $('#copyLatest').onclick=()=>copyText(coordinateText(last));
     $('#view').querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>copyText(b.dataset.copy));
     $('#useCurrent').onclick=()=>{if(!pos)return toast('No current phone position is available.', 'error');$('#zoneLat').value=pos.lat;$('#zoneLng').value=pos.lng;toast('Coordinates filled from the phone position.', 'success');};
-    $('#saveZone').onclick=async()=>{try{await api('setGeofence',{deviceId:id,name:$('#zoneName').value,lat:+$('#zoneLat').value,lng:+$('#zoneLng').value,radius:+$('#zoneRadius').value});toast('Geofence saved. The phone will refresh registered zones on its next sync.', 'success');locationView();}catch(e){toast('Could not save geofence: '+e.message, 'error');}};
-    $('#view').querySelectorAll('[data-zone-delete]').forEach(b=>b.onclick=async()=>{try{await api('deleteGeofence',{deviceId:id,id:b.dataset.zoneDelete});toast('Geofence deleted.', 'success');locationView();}catch(e){toast(e.message, 'error');}});
-    $('#createShare').onclick=async()=>{try{const r=await api('createShare',{deviceId:id,hours:+$('#shareHours').value});const url=new URL('share.html',location.href);url.searchParams.set('token',r.token);lastShareLink=url.toString();$('#shareLink').textContent=lastShareLink;await copyText(lastShareLink);toast('Share link created and copied.', 'success');}catch(e){toast('Share creation failed: '+e.message, 'error');}};
-    $('#view').querySelectorAll('[data-share-revoke]').forEach(b=>b.onclick=async()=>{try{await api('revokeLocationShare',{deviceId:id,tokenId:b.dataset.shareRevoke});toast('Share link revoked.', 'success');locationView();}catch(e){msg(e.message);}});
+    $('#saveZone').onclick=async()=>{try{await api('setGeofence',{deviceId:id,name:$('#zoneName').value,lat:+$('#zoneLat').value,lng:+$('#zoneLng').value,radius:+$('#zoneRadius').value});toast('Geofence saved. The phone will refresh registered zones on its next sync.', 'success');locationView();}catch(e){reportFailure('saveGeofence:' + id, e, { notify: false });toast('Could not save geofence: '+e.message, 'error');}};
+    $('#view').querySelectorAll('[data-zone-delete]').forEach(b=>b.onclick=async()=>{try{await api('deleteGeofence',{deviceId:id,id:b.dataset.zoneDelete});toast('Geofence deleted.', 'success');locationView();}catch(e){reportFailure('deleteGeofence:' + id, e, { notify: false });toast('Could not delete geofence: ' + e.message, 'error');}});
+    $('#createShare').onclick=async()=>{try{const r=await api('createShare',{deviceId:id,hours:+$('#shareHours').value});const url=new URL('share.html',location.href);url.searchParams.set('token',r.token);lastShareLink=url.toString();$('#shareLink').textContent=lastShareLink;await copyText(lastShareLink);toast('Share link created and copied.', 'success');}catch(e){reportFailure('createShare:' + id, e, { notify: false });toast('Share creation failed: '+e.message, 'error');}};
+    $('#view').querySelectorAll('[data-share-revoke]').forEach(b=>b.onclick=async()=>{try{await api('revokeLocationShare',{deviceId:id,tokenId:b.dataset.shareRevoke});toast('Share link revoked.', 'success');locationView();}catch(e){reportFailure('revokeLocationShare:' + id, e, { notify: false });msg('Could not revoke share link: ' + e.message);}});
   } catch(e) { reportFailure('locationView', e, { notify: false }); setView(empty('Could not load location data: '+e.message)); }
 }
 
@@ -1117,7 +1387,7 @@ async function activityView() {
       `<div class=\"cards\">${card('Steps',cur.steps.toLocaleString(),deltaText)}${card('Distance',(cur.dist/1000).toFixed(2)+' km',`${(avgDist/1000).toFixed(2)} km average per day · ${distDeltaText}`)}${card('Average steps',avgSteps.toLocaleString(),'per calendar day in selected period')}${card('Previous steps',prev.steps.toLocaleString(),'immediately preceding period')}</div>`+
       box('activityChart','Daily steps and distance')+panel('<h3>Daily steps and distance</h3>'+table(['Date','Steps','Distance (km)','Source'], current.map(r=>[esc(r.date||r.id),n(r.steps).toLocaleString(),(n(r.distanceMeters)/1000).toFixed(2),esc(r.source||'unknown')]),'steps-distance.csv'))+panel('<h3>Detected places</h3><p class=\"hint\">Places are coordinate clusters of stationary periods. Rename them here; no map is used.</p>'+items));
     $('#view').querySelectorAll('[data-period]').forEach(b=>b.onclick=()=>{activityRange=b.dataset.period;activityView();});
-    $('#view').querySelectorAll('[data-place-save]').forEach(b=>b.onclick=async()=>{const placeId=b.dataset.placeSave,label=document.querySelector(`[data-place-label=\"${placeId}\"]`).value.trim();try{await api('renamePlace',{deviceId:id,placeId,label});toast('Place renamed.', 'success');activityView();}catch(e){toast('Rename failed: '+e.message, 'error');}});
+    $('#view').querySelectorAll('[data-place-save]').forEach(b=>b.onclick=async()=>{const placeId=b.dataset.placeSave,label=document.querySelector(`[data-place-label=\"${placeId}\"]`).value.trim();try{await api('renamePlace',{deviceId:id,placeId,label});toast('Place renamed.', 'success');activityView();}catch(e){reportFailure('renamePlace:' + id, e, { notify: false });toast('Rename failed: '+e.message, 'error');}});
     const chartRows = activityRange === 'day'
       ? rows.filter(r => (r.date || r.id) === today())
       : activityRange === 'week'
@@ -1151,7 +1421,7 @@ function cadenceOption(value, options, fallback) {
   return options.some(([allowed]) => allowed === v) ? v : fallback;
 }
 function collectionExpectedMs(d, type) {
-  const powerMode = ['normal','saver','ultra'].includes(d.powerMode) ? d.powerMode : 'normal';
+  const powerMode = devicePowerMode(d);
   const locationOverride = !!d.lostMode || Number(d.dashboardLiveUntil || 0) > Date.now();
   if (powerMode === 'saver' && type === 'stepsDistance') return 24 * 60 * 60 * 1000;
   if (powerMode === 'saver' && (type === 'appUsage' || type === 'screenTime')) return 30 * 60 * 1000;
@@ -1189,7 +1459,7 @@ function healthRowsForDevice(id, d) {
   const h = d.health || {}, last = h.lastSuccess || {}, permissions = h.permissions || {}, features = h.features || {};
   const mode = collectionMode(d);
   return HEALTH_TYPES.map(([key, label, cadence]) => {
-    const ultraPaused = d.powerMode === 'ultra' && ['appUsage','screenTime','calendar','notifications','volume','stepsDistance'].includes(key);
+    const ultraPaused = devicePowerMode(d) === 'ultra' && ['appUsage','screenTime','calendar','notifications','volume','stepsDistance'].includes(key);
     if (ultraPaused) return `<div class="health-row"><b>${esc(label)}</b><span>Collection is paused by Ultra Saver<br><small>Expected: paused in Ultra Saver</small></span><span class="health-state unknown">Paused</span><span class="health-cause">Switch to Normal or Battery Saver to resume this stream.</span></div>`;
     const at = Number(last[key] || 0), expectedMs = cadence === 'event' ? 24 * 60 * 60 * 1000 : collectionExpectedMs(d, key);
     const ageMs = at ? Date.now() - at : Infinity;
@@ -1257,13 +1527,13 @@ function refreshCadenceCards() {
     const idle = cadenceOption(d.collectionIdleMinutes, IDLE_OPTIONS, 1);
     const bg = cadenceOption(d.collectionFrequencyMinutes, FREQ_OPTIONS, 15);
     const els = { live: $('#freq-live-' + id), idle: $('#freq-idle-' + id), bg: $('#freq-bg-' + id) };
-    const overridden = d.powerMode === 'saver' || d.powerMode === 'ultra';
+    const overridden = devicePowerMode(d) === 'saver' || devicePowerMode(d) === 'ultra';
     if (els.live) { els.live.value = String(live); els.live.disabled = overridden; }
     if (els.idle) { els.idle.value = String(idle); els.idle.disabled = overridden; }
     if (els.bg) { els.bg.value = String(bg); els.bg.disabled = overridden; }
     let overrideNote = card.querySelector('[data-power-override]');
     if (overridden && !overrideNote) { overrideNote = document.createElement('p'); overrideNote.className = 'cadence-phone-notice'; overrideNote.dataset.powerOverride = 'true'; card.querySelector('.cadence-meta')?.after(overrideNote); }
-    if (overrideNote) { if (overridden) overrideNote.textContent = `Overridden by ${powerModeLabel(d.powerMode)}. Saved intervals are retained and apply again in Normal mode.`; else overrideNote.remove(); }
+    if (overrideNote) { if (overridden) overrideNote.textContent = `Overridden by ${powerModeLabel(devicePowerMode(d))}. Saved intervals are retained and apply again in Normal mode.`; else overrideNote.remove(); }
     const estimate = $('#cadence-estimate-' + id);
     if (estimate) estimate.innerHTML = cadenceEstimateHtml(live, idle, bg);
   });
@@ -1283,8 +1553,8 @@ async function settingsView() {
       const live = LIVE_OPTIONS.some(x => x[0] === Number(d.collectionLiveSeconds)) ? Number(d.collectionLiveSeconds) : 15;
       const idle = IDLE_OPTIONS.some(x => x[0] === Number(d.collectionIdleMinutes)) ? Number(d.collectionIdleMinutes) : 1;
       const background = FREQ_OPTIONS.some(x => x[0] === Number(d.collectionFrequencyMinutes)) ? Number(d.collectionFrequencyMinutes) : 15;
-      const overridden = d.powerMode === 'saver' || d.powerMode === 'ultra';
-      return `<section class="cadence-device" data-cadence-card="${esc(id)}"><h4>${esc(devName(id))}</h4><div class="cadence-meta" data-cadence-meta="${esc(id)}">${cadenceChangedMeta(d)}</div>${d.collectionChangedBy === 'phone' ? '<p class="cadence-phone-notice" data-phone-notice="' + esc(id) + '">This phone changed its collection frequency.</p>' : ''}${overridden ? `<p class="cadence-phone-notice">Overridden by ${powerModeLabel(d.powerMode)}. Saved intervals are retained and apply again in Normal mode.</p>` : ''}<div class="cadence-grid">
+      const overridden = devicePowerMode(d) === 'saver' || devicePowerMode(d) === 'ultra';
+      return `<section class="cadence-device" data-cadence-card="${esc(id)}"><h4>${esc(devName(id))}</h4><div class="cadence-meta" data-cadence-meta="${esc(id)}">${cadenceChangedMeta(d)}</div>${d.collectionChangedBy === 'phone' ? '<p class="cadence-phone-notice" data-phone-notice="' + esc(id) + '">This phone changed its collection frequency.</p>' : ''}${overridden ? `<p class="cadence-phone-notice">Overridden by ${powerModeLabel(devicePowerMode(d))}. Saved intervals are retained and apply again in Normal mode.</p>` : ''}<div class="cadence-grid">
         <label>Live — dashboard open${sel_('freq-live-' + id, LIVE_OPTIONS, live, overridden)}<small>Collection checks while this dashboard is open and its Live switch is on. Minimum 5 seconds; unchanged fast status data keeps a 60-second write floor.</small></label>
         <label>Idle — dashboard closed, tracking service running${sel_('freq-idle-' + id, IDLE_OPTIONS, idle, overridden)}<small>Used when the dashboard is closed and the phone's Always-on foreground sync service remains active.</small></label>
         <label>Background fallback${sel_('freq-bg-' + id, FREQ_OPTIONS, background, overridden)}<small>WorkManager when the faster foreground tracking service is not running. Android requires at least 15 minutes.</small></label>
@@ -1301,9 +1571,9 @@ async function settingsView() {
         diagnosticsPanelHtml()
       );
       bindDiagnosticsPanel();
-      $('#settings-test-alert').onclick = async () => { try { const r = await api('testAlert'); toast('Test alert sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testEmail', e, { notify: false }); toast(e.message, 'error'); } };
-      $('#settings-test-usage').onclick = async () => { try { const r = await api('testUsageLimit'); toast('Test usage-limit email sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testEmail', e, { notify: false }); toast(e.message, 'error'); } };
-      $('#settings-test-weekly').onclick = async () => { try { const r = await api('testWeeklySummary'); toast('Test weekly summary sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testEmail', e, { notify: false }); toast(e.message, 'error'); } };
+      $('#settings-test-alert').onclick = async () => { try { const r = await api('testAlert'); if (r.sent === false) { toast('Test alert could not be sent. Check Apps Script Executions for the MailApp error.', 'error'); return; } toast('Test alert sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testAlert', e, { notify: false }); toast(e.message, 'error'); } };
+      $('#settings-test-usage').onclick = async () => { try { const r = await api('testUsageLimit'); if (r.sent === false) { toast('Test usage-limit email could not be sent. Check Apps Script Executions for the MailApp error.', 'error'); return; } toast('Test usage-limit email sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testUsageLimit', e, { notify: false }); toast(e.message, 'error'); } };
+      $('#settings-test-weekly').onclick = async () => { try { const r = await api('testWeeklySummary'); if (r.sent === false) { toast('Test weekly summary could not be sent. Check Apps Script Executions for the MailApp error.', 'error'); return; } toast('Test weekly summary sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testWeeklySummary', e, { notify: false }); toast(e.message, 'error'); } };
       $('#settings-theme').onclick = () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); settingsView(); };
       $('#settings-save-frequency').onclick = saveFrequencies;
       $('#settings-reset-frequency').onclick = resetFrequencies;
@@ -1321,7 +1591,7 @@ async function settingsView() {
       diagnosticsPanelHtml()
     );
     bindDiagnosticsPanel();
-    $('#settings-test-alert').onclick = async () => { try { const r = await api('testAlert'); toast('Test alert sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testEmail', e, { notify: false }); toast(e.message, 'error'); } };
+    $('#settings-test-alert').onclick = async () => { try { const r = await api('testAlert'); if (r.sent === false) { toast('Test alert could not be sent. Check Apps Script Executions for the MailApp error.', 'error'); return; } toast('Test alert sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testAlert', e, { notify: false }); toast(e.message, 'error'); } };
     $('#settings-theme').onclick = () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); settingsView(); };
     $('#settings-save-frequency').onclick = saveFrequencies;
     $('#settings-reset-frequency').onclick = resetFrequencies;
@@ -1357,8 +1627,8 @@ async function settingsView() {
     });
     $('#usage-rules').addEventListener('click', e => { const b = e.target.closest('[data-rule-remove]'); if (!b) return; settingsRules.splice(Number(b.dataset.ruleRemove), 1); settingsView(); });
     $('#save-usage').onclick = saveUsageLimits;
-    $('#test-usage-email').onclick = async () => { try { const r = await api('testUsageLimit'); toast('Usage-limit test sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testEmail', e, { notify: false }); toast(e.message, 'error'); } };
-    $('#test-weekly-summary').onclick = async () => { try { const r = await api('testWeeklySummary'); toast('Weekly-summary test sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testEmail', e, { notify: false }); toast(e.message, 'error'); } };
+    $('#test-usage-email').onclick = async () => { try { const r = await api('testUsageLimit'); if (r.sent === false) { toast('Usage-limit test could not be sent. Check Apps Script Executions for the MailApp error.', 'error'); return; } toast('Usage-limit test sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testUsageLimit', e, { notify: false }); toast(e.message, 'error'); } };
+    $('#test-weekly-summary').onclick = async () => { try { const r = await api('testWeeklySummary'); if (r.sent === false) { toast('Weekly-summary test could not be sent. Check Apps Script Executions for the MailApp error.', 'error'); return; } toast('Weekly-summary test sent to ' + r.to, 'success'); } catch (e) { reportFailure('settings.testWeeklySummary', e, { notify: false }); toast(e.message, 'error'); } };
     $('#settings-save-all').onclick = saveSettingsAll;
     $('#weekly-enabled').onchange = () => { ownerSettings.weeklySummaryEnabled = $('#weekly-enabled').checked; };
   } catch (e) { reportFailure('settingsView', e, { notify: false }); setView(empty('Could not load Settings: ' + e.message) + diagnosticsPanelHtml()); bindDiagnosticsPanel(); }
@@ -1377,7 +1647,10 @@ function cadenceEstimate(liveSeconds, idleMinutes, backgroundMinutes) {
   const liveDay = Math.ceil((86400 / liveSeconds) * 2);
   const idleDay = Math.ceil((1440 / idleMinutes) * 2);
   const fallbackDay = Math.ceil((1440 / backgroundMinutes) * 2);
-  return { liveDay, idleDay, fallbackDay, total: Math.max(liveDay, idleDay) + fallbackDay };
+  const watchCandidateBudget = 300; // 300 candidate documents, refreshed no more than once per day.
+  const liveStatusBudget = 10;       // Conservative allowance for on-change state transitions.
+  const auxiliary = watchCandidateBudget + liveStatusBudget; // E-mails are not Firestore writes.
+  return { liveDay, idleDay, fallbackDay, auxiliary, total: Math.max(liveDay, idleDay) + fallbackDay + auxiliary };
 }
 function cadenceEstimateHtml(live, idle, background) {
   const e = cadenceEstimate(live, idle, background);
@@ -1385,7 +1658,7 @@ function cadenceEstimateHtml(live, idle, background) {
   const warning = state === 'bad' ? '<strong class="cadence-warning bad">High write estimate — this approaches or exceeds the 20,000 writes/day free-tier allowance.</strong>' :
     state === 'warn' ? '<strong class="cadence-warning warn">Elevated write estimate — monitor daily Firestore usage.</strong>' :
     '<span class="cadence-ok">Below the warning threshold for the 20,000 writes/day free-tier allowance.</span>';
-  return `<div class="cadence-estimate-main"><b>Estimated core Firestore writes per day: ${e.total.toLocaleString()}</b><span>Live all day: ${e.liveDay.toLocaleString()} · Idle all day: ${e.idleDay.toLocaleString()} · Background fallback: ${e.fallbackDay.toLocaleString()}</span></div>${warning}<small>Conservative upper bound: assumes up to two core writes per active telemetry batch and the faster of Live/Idle for 24 hours, plus fallback batches. Changed app-usage rows, location batches and notifications can add writes; actual use is usually lower when signals do not change. Faster intervals can use more battery.</small>`;
+  return `<div class="cadence-estimate-main"><b>Estimated core Firestore writes per day: ${e.total.toLocaleString()}</b><span>Live all day: ${e.liveDay.toLocaleString()} · Idle all day: ${e.idleDay.toLocaleString()} · Background fallback: ${e.fallbackDay.toLocaleString()} · Watchlist/live-status allowance: ${e.auxiliary.toLocaleString()}</span></div>${warning}<small>Conservative upper bound: assumes up to two core writes per active telemetry batch and the faster of Live/Idle for 24 hours, plus fallback batches, 300 throttled candidate writes and 10 live-status transitions. Watch-alert e-mails are not Firestore writes. Per-notification history, changed app-usage rows and location batches can add writes; actual use is usually lower when signals do not change. Faster intervals can use more battery.</small>`;
 }
 function updateCadenceEstimateFromInputs(changedId) {
   const id = changedId.replace(/^freq-(live|idle|bg)-/, '');
@@ -1398,7 +1671,7 @@ async function saveFrequencies(quiet = false) {
   try {
     let skipped = 0;
     for (const id of Object.keys(devices)) {
-      if (devices[id].powerMode === 'saver' || devices[id].powerMode === 'ultra') { skipped++; continue; }
+      if (devicePowerMode(devices[id]) === 'saver' || devicePowerMode(devices[id]) === 'ultra') { skipped++; continue; }
       const values = cadenceValuesFromInputs(id);
       if (!LIVE_OPTIONS.some(x => x[0] === values.collectionLiveSeconds)) throw new Error('Choose a supported Live interval.');
       if (!IDLE_OPTIONS.some(x => x[0] === values.collectionIdleMinutes)) throw new Error('Choose a supported Idle interval.');
@@ -1419,7 +1692,7 @@ async function resetFrequencies() {
     collectionChangedBy: 'dashboard', collectionChangedAt: Date.now() };
   try {
     for (const id of Object.keys(devices)) {
-      if (devices[id].powerMode === 'saver' || devices[id].powerMode === 'ultra') continue;
+      if (devicePowerMode(devices[id]) === 'saver' || devicePowerMode(devices[id]) === 'ultra') continue;
       await updateDoc(doc(db, 'devices', id), defaults);
       Object.assign(devices[id], defaults);
     }
@@ -1504,14 +1777,14 @@ function openTab(name) {
   render();
 }
 function buildMobileMore() {
-  const entries = [['calendar','Calendar'],['notifications','Notifications'],['insights','Insights'],['remote','Remote control'],['location','Location'],['activity','Activity'],['photos','Photos'],['phones','Phones & alerts'],['settings','Settings']];
+  const entries = [['calendar','Calendar'],['notifications','Notifications'],['watchlist','Watchlist'],['insights','Insights'],['remote','Remote control'],['location','Location'],['activity','Activity'],['photos','Photos'],['phones','Phones & alerts'],['settings','Settings']];
   $('#mobile-more').innerHTML = entries.map(([v,l]) => `<button role="menuitem" data-t="${v}">${l}</button>`).join('');
 }
 function healthDotUpdate() {
   const dot = $('#health-dot'); if (!dot) return;
   let worst = 'good';
   Object.values(devices).forEach(d => HEALTH_TYPES.forEach(([key, label, cadence]) => {
-    if (d.powerMode === 'ultra' && ['appUsage','screenTime','calendar','notifications','volume','stepsDistance'].includes(key)) return;
+    if (devicePowerMode(d) === 'ultra' && ['appUsage','screenTime','calendar','notifications','volume','stepsDistance'].includes(key)) return;
     const h = d.health || {}, p = h.permissions || {}, f = h.features || {};
     if (p.notificationsAllowed === false) { worst = 'bad'; return; }
     const disabled = (key === 'notifications' && (f.notificationCaptureEnabled === false || p.notificationListenerEnabled === false)) ||
@@ -1530,7 +1803,7 @@ function healthDotUpdate() {
   dot.title = worst === 'bad' ? 'Data health: stalled items; open Settings' : worst === 'warn' ? 'Data health: late or not yet received items; open Settings' : 'Data health: open Settings';
 }
 
-const views = { overview, apps: appsView, screen: screenView, device: deviceView, calendar: calView, notifications: notesView, insights: insightsView, remote: remoteView, location: locationView, activity: activityView, photos: photosView, phones: phonesView, settings: settingsView };
+const views = { overview, apps: appsView, screen: screenView, device: deviceView, calendar: calView, notifications: notesView, watchlist: watchlistView, insights: insightsView, remote: remoteView, location: locationView, activity: activityView, photos: photosView, phones: phonesView, settings: settingsView };
 function render() {
   if (tab !== 'remote') stopAudit();
   renderBanner();
@@ -1558,19 +1831,22 @@ async function load(quiet) {
 function attachDevice(id) {
   if (deviceUnsubs[id]) return;
   const dref = doc(db, 'devices', id);
-  const u1 = onSnapshot(query(collection(dref, 'samples'), orderBy('timestamp', 'desc'), limit(10)), snap => {     // newest battery samples, instantly
+  const u1 = onSnapshotGuarded(query(collection(dref, 'samples'), orderBy('timestamp', 'desc'), limit(10)), snap => {     // newest battery samples, instantly
     const s = (store[id] ||= {}); s.samples = s.samples || [];
     const lastTs = s.samples.length ? ts(s.samples[s.samples.length - 1]) : 0;
     const fresh = snap.docs.map(d => d.data()).filter(r => ts(r) > lastTs).reverse();
     if (fresh.length) { s.samples.push(...fresh); softRender(); }
-  }, () => {});
-  const u2 = onSnapshot(query(collection(dref, 'notifications'), orderBy('timestamp', 'desc'), limit(40)), snap => {
+  }, error => msg('Could not load live samples for phone ' + id + ': ' + error.message), 'loadDeviceSamples:' + id);
+  const u2 = onSnapshotGuarded(query(collection(dref, 'notifications'), orderBy('timestamp', 'desc'), limit(40)), snap => {
     liveNotes[id] = snap.docs.map(d => ({ ...d.data(), deviceId: id })); renderDrawer();
     if (tab === 'notifications' && notes && document.activeElement && document.activeElement.tagName !== 'SELECT') loadNotes().then(() => { if (tab === 'notifications' && $('#nlist')) drawNotes(); });
-  }, () => {});
-  deviceUnsubs[id] = [u1, u2];
+  }, error => msg('Could not load live notifications for phone ' + id + ': ' + error.message), 'loadDeviceNotifications:' + id);
+  const u3 = onSnapshotGuarded(doc(db, 'devices', id, 'liveStatus', 'current'), snap => {
+    liveStatuses[id] = snap.exists() ? snap.data() : null; renderBanner();
+  }, error => reportFailure('loadLiveStatus:' + id, error, { notify: false }), 'loadLiveStatus:' + id);
+  deviceUnsubs[id] = [u1, u2, u3];
 }
-function detachDevice(id) { (deviceUnsubs[id] || []).forEach(f => f()); delete deviceUnsubs[id]; delete liveNotes[id]; delete store[id]; }
+function detachDevice(id) { (deviceUnsubs[id] || []).forEach(f => f()); delete deviceUnsubs[id]; delete liveNotes[id]; delete liveStatuses[id]; delete store[id]; renderBanner(); }
 
 const dot = d => ({ live: '🟢', on: '🟡', off: '⚪', frozen: '❄️' }[devStatus(d).k]);
 function fillSelect() {
@@ -1580,7 +1856,7 @@ function fillSelect() {
   const el = $('#device');
   el.innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('') || '<option value="">No phones yet</option>';
   el.value = sel;
-  renderStatusStrip();
+  renderStatusStrip(); updateDeleteSelectedButton();
   if (el.value !== sel && opts.length) { sel = opts[0][0]; el.value = sel; }
 }
 function startDevices() {
@@ -1588,7 +1864,7 @@ function startDevices() {
   const deviceQuery = registeredOwner
     ? collection(db, 'devices')
     : query(collection(db, 'devices'), where('sharedUids', 'array-contains', user.uid));
-  unsubs.push(onSnapshot(deviceQuery, async snap => {
+  unsubs.push(onSnapshotGuarded(deviceQuery, async snap => {
     console.log('[DEBUG] devices snapshot fired, doc count =', snap.docs.length, snap.docs.map(d => d.id));
     const priorDevices = devices;
     const prev = new Set(Object.keys(priorDevices)), now = {};
@@ -1611,7 +1887,80 @@ function startDevices() {
     else if (tab === 'phones' && sharedAccessChanged && !(document.activeElement && document.activeElement.tagName === 'INPUT')) {
       await phonesView();
     }
-  }, e => { console.error('[DEBUG] devices snapshot error:', e.code, e.message); msg('Could not read your phones: ' + e.message); }));
+  }, e => { console.error('[DEBUG] devices snapshot error:', e.code, e.message); msg('Could not read your phones: ' + e.message); }, 'loadDevices:' + (registeredOwner ? 'registered-owner' : 'shared-user')));
+}
+
+
+async function watchlistView() {
+  const id = primary();
+  if (!id || !devices[id]) return setView(noPhones());
+  setView(panel('<h3>Notification watchlist</h3><p class="hint">Conversation candidates are discovered from notification metadata. Matching runs on the phone from its locally cached rules. Notification previews are never included in e-mail unless both notification text collection and the rule’s Include preview switch are enabled.</p><p class="loading">Loading watch rules and candidates…</p>'));
+  try {
+    const base = collection(db, 'devices', id, 'watchRules');
+    const [rulesSnap, candidatesSnap, notificationSnap] = await Promise.all([
+      getDocs(query(base, orderBy('updatedAt', 'desc'), limit(100))),
+      getDocs(query(collection(db, 'devices', id, 'watchCandidates'), orderBy('lastSeen', 'desc'), limit(300))),
+      getDocs(query(collection(db, 'devices', id, 'notifications'), orderBy('timestamp', 'desc'), limit(500)))
+    ]);
+    if (tab !== 'watchlist') return;
+    const rules = rulesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const candidates = candidatesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const lastMatchByRule = new Map();
+    notificationSnap.docs.forEach(d => {
+      const row = d.data(), at = Number(row.timestamp || 0);
+      (Array.isArray(row.watchRuleIds) ? row.watchRuleIds : []).forEach(ruleId => {
+        if (!lastMatchByRule.has(ruleId)) lastMatchByRule.set(ruleId, at);
+      });
+    });
+    const ruleKey = (pkg, key) => rules.find(r => r.packageName === pkg && (r.allApp || r.conversationKey === key));
+    const installed = Array.isArray(devices[id].installedApps) ? devices[id].installedApps : [];
+    const appMap = new Map();
+    installed.forEach(a => { if (a && a.package) appMap.set(a.package, a.name || a.package); });
+    candidates.forEach(c => appMap.set(c.packageName, c.appLabel || appMap.get(c.packageName) || c.packageName));
+    const notificationApps = new Set(candidates.map(c => c.packageName));
+    const appOptions = [...appMap.entries()].sort((a,b) => Number(notificationApps.has(b[0])) - Number(notificationApps.has(a[0])) || a[1].localeCompare(b[1])).map(([pkg,label]) => `<option value="${esc(pkg)}">${esc(label)}${notificationApps.has(pkg) ? ' · notifications seen' : ''}</option>`).join('');
+    const drawCandidates = () => {
+      const pkg = $('#watch-app-filter')?.value || '', q = ($('#watch-search')?.value || '').trim().toLowerCase();
+      const recent = $('#watch-recent')?.checked !== false, minAt = Date.now() - 30 * 864e5;
+      const visible = candidates.filter(c => (!pkg || c.packageName === pkg) && (!recent || Number(c.lastSeen || 0) >= minAt) &&
+        (!q || `${c.appLabel} ${c.packageName} ${c.displayName} ${c.conversationKey}`.toLowerCase().includes(q)));
+      $('#watch-candidate-body').innerHTML = visible.map(c => {
+        const existing = ruleKey(c.packageName, c.conversationKey);
+        return `<tr><td>${esc(c.appLabel || c.packageName)}</td><td>${esc(c.displayName || 'Conversation')}</td><td>${esc(ago(Number(c.lastSeen) || 0))}</td><td>${n(c.count)}</td><td>${existing ? '<span class="pill">Watched</span>' : `<button data-watch-add="${esc(c.id)}">Watch conversation</button>`} <button data-watch-app="${esc(c.id)}">Watch all from app</button></td></tr>`;
+      }).join('') || '<tr><td colspan="5">No candidates match this app/filter. A person or group appears after it sends a notification that the phone receives.</td></tr>';
+    };
+    const ruleRows = rules.map(r => `<tr><td>${esc(r.appLabel || r.packageName)}</td><td>${esc(r.allApp ? 'All conversations' : r.displayName || r.conversationKey || 'Conversation')}</td><td><span class="watch-highlight-badge">★ Highlight</span></td><td><label><input type="checkbox" data-watch-field="emailEnabled" data-watch-id="${esc(r.id)}" ${r.emailEnabled ? 'checked' : ''}> E-mail me</label></td><td><label><input type="checkbox" data-watch-field="includeText" data-watch-id="${esc(r.id)}" ${r.includeText ? 'checked' : ''}> Include preview</label></td><td><label><input type="checkbox" data-watch-field="muted" data-watch-id="${esc(r.id)}" ${r.muted ? 'checked' : ''}> Muted</label></td><td>${lastMatchByRule.has(r.id) ? esc(ago(lastMatchByRule.get(r.id))) : 'Never'}</td><td><button data-watch-delete="${esc(r.id)}" class="danger">Remove</button></td></tr>`).join('');
+    setView(panel(`<h3>Notification watchlist · ${esc(devName(id))}</h3><p class="hint">Phone-side matching is local. Each rule highlights matching notifications. E-mail is sent only when both this rule’s E-mail me toggle and the owner’s global Send alert e-mails switch are on. The server deduplicates individual notification events, limits each rule to one e-mail per 2 minutes and caps delivery at 30 e-mails per device per day; bursts are grouped into a digest. Message previews are off by default.</p><h4>Choose an app, then a conversation</h4><div class="formgrid"><label>App<select id="watch-app-filter"><option value="">All installed apps</option>${appOptions}</select></label><label>Search conversations<input id="watch-search" type="search" placeholder="Search chat/person/group"></label><label class="sw"><input id="watch-recent" type="checkbox" checked><span class="knob"></span><span>Recent (30 days)</span></label></div><p class="hint">Notification-capable apps (apps that have generated notifications) appear first; other installed apps are also listed. Apps are taken from the phone's installed-app list. People/groups appear here only after a notification from them reaches the phone; Android does not allow this app to enumerate private chat lists directly.</p><div class="tw"><table><thead><tr><th>App</th><th>Conversation</th><th>Last seen</th><th>Observed batches</th><th>Action</th></tr></thead><tbody id="watch-candidate-body"></tbody></table></div><h4>Active rules</h4><div class="tw"><table><thead><tr><th>App</th><th>Target</th><th>Highlight</th><th>E-mail</th><th>Preview</th><th>Muted</th><th>Last match</th><th></th></tr></thead><tbody>${ruleRows || '<tr><td colspan="6">No watch rules created.</td></tr>'}</tbody></table></div><p class="hint">A preview can contain private message content. Keep Include preview off unless you explicitly need it. Candidate names come from notification metadata; apps may not expose conversation titles.</p>`));
+    drawCandidates();
+    $('#watch-app-filter').onchange = drawCandidates; $('#watch-search').oninput = drawCandidates; $('#watch-recent').onchange = drawCandidates;
+    $('#view').onclick = async e => {
+      const add = e.target.closest('[data-watch-add],[data-watch-app]');
+      const toggle = e.target.closest('[data-watch-field]');
+      const del = e.target.closest('[data-watch-delete]');
+      try {
+        if (add) {
+          const candidate = candidates.find(c => c.id === (add.dataset.watchAdd || add.dataset.watchApp));
+          if (!candidate) throw new Error('The selected candidate is no longer available. Reload the Watchlist tab.');
+          const allApp = !!add.dataset.watchApp;
+          const dupe = rules.find(r => r.packageName === candidate.packageName && (allApp ? r.allApp : r.conversationKey === candidate.conversationKey));
+          if (dupe) { toast('This watch rule already exists.'); return; }
+          const ruleRef = doc(collection(db, 'devices', id, 'watchRules'));
+          const now = Date.now();
+          await setDoc(ruleRef, { packageName: candidate.packageName, appLabel: candidate.appLabel || candidate.packageName,
+            conversationKey: allApp ? '' : candidate.conversationKey, displayName: allApp ? 'All conversations' : candidate.displayName || 'Conversation',
+            isGroup: !!candidate.isGroup, allApp, emailEnabled: false, includeText: false, muted: false, createdAt: now, updatedAt: now });
+          try { await api('command', { deviceId: id, type: 'sync_now', params: { reason: 'watchlist-rule-updated' } }); } catch (wakeError) { reportFailure('watchlistWake:' + id, wakeError, { notify: false }); }
+          toast('Watch rule added. Phone rule cache will refresh automatically.', 'success'); await watchlistView();
+        } else if (toggle) {
+          await updateDoc(doc(db, 'devices', id, 'watchRules', toggle.dataset.watchId), { [toggle.dataset.watchField]: toggle.checked, updatedAt: Date.now() });
+          try { await api('command', { deviceId: id, type: 'sync_now', params: { reason: 'watchlist-rule-updated' } }); } catch (wakeError) { reportFailure('watchlistWake:' + id, wakeError, { notify: false }); }
+          toast('Watch rule updated.', 'success');
+        } else if (del) {
+          await deleteDoc(doc(db, 'devices', id, 'watchRules', del.dataset.watchDelete)); try { await api('command', { deviceId: id, type: 'sync_now', params: { reason: 'watchlist-rule-updated' } }); } catch (wakeError) { reportFailure('watchlistWake:' + id, wakeError, { notify: false }); } toast('Watch rule removed.', 'success'); await watchlistView();
+        }
+      } catch (error) { reportFailure('watchlistAction:' + id, error); toast('Watchlist update failed: ' + error.message, 'error'); }
+    };
+  } catch (error) { reportFailure('watchlistView:' + id, error); setView(panel('<h3>Watchlist unavailable</h3><p class="error">Could not load notification watch data: ' + esc(error.message) + '</p>')); }
 }
 
 /* ---------- live mode: while this page is open, ask each phone to report every 15 s ---------- */
@@ -1745,10 +2094,17 @@ async function boot() {
     stopAll(); showLogin(e.message || 'Could not authorize this Google account.');
   }
 }
+let activeAuthUid = '';
 function startFirebase() {
   if (String(FIREBASE_CONFIG.apiKey).startsWith('PASTE')) { showLogin('Fill in website/config.js first (see SETUP.md, step 4).'); $('#signin').disabled = true; return; }
   fbApp = initializeApp(FIREBASE_CONFIG); auth = getAuth(fbApp); db = getFirestore(fbApp);
   onAuthStateChanged(auth, async u => {
+    const nextUid = u?.uid || '';
+    if (activeAuthUid && nextUid && activeAuthUid !== nextUid) {
+      // An account switch must detach listeners owned by the previous UID before booting the new account.
+      stopAll();
+    }
+    activeAuthUid = nextUid;
     user = u;
     if (!u) { stopAll(); showLogin('Sign in with your Google account to view registered devices or accept a shared invitation.'); return; }
     const googleProvider = (u.providerData || []).some(p => p.providerId === 'google.com');
@@ -1761,15 +2117,49 @@ function startFirebase() {
   });
 }
 $('#signin').addEventListener('click', async () => {
-  try { await signInWithPopup(auth, new GoogleAuthProvider()); }
-  catch (e) {
+  const button = $('#signin');
+  // A second click while the first popup is active can make Firebase cancel
+  // the earlier request with auth/cancelled-popup-request.
+  if (signInRequestInFlight) return;
+  if (!auth) {
+    const error = new Error('Firebase Authentication is not initialized. Check website/config.js and the Firebase initialization logs.');
+    reportFailure('signInWithPopup', error, { notify: false });
+    $('#loginmsg').textContent = error.message;
+    return;
+  }
+
+  signInRequestInFlight = true;
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  const originalLabel = button.dataset.originalLabel || button.textContent;
+  button.dataset.originalLabel = originalLabel;
+  button.textContent = 'Opening Google sign-in…';
+
+  try {
+    await signInWithPopup(auth, new GoogleAuthProvider());
+  } catch (e) {
     if (e.code === 'auth/popup-blocked' || e.code === 'auth/operation-not-supported-in-this-environment') {
-      try { await signInWithRedirect(auth, new GoogleAuthProvider()); }
-      catch (redirectError) { reportFailure('signInWithRedirect', redirectError); $('#loginmsg').textContent = 'Sign-in redirect failed: ' + redirectError.message; }
-    } else if (e.code !== 'auth/popup-closed-by-user') {
+      try {
+        await signInWithRedirect(auth, new GoogleAuthProvider());
+      } catch (redirectError) {
+        reportFailure('signInWithRedirect', redirectError, { notify: false });
+        $('#loginmsg').textContent = `Google sign-in redirect failed (${redirectError.code || redirectError.name || 'unknown'}): ${redirectError.message || 'No error message returned.'}`;
+      }
+    } else if (e.code === 'auth/cancelled-popup-request') {
+      const explanation = 'Firebase cancelled this popup because another Google sign-in request was started. This can happen when another tab or popup is already signing in. Close extra Activity Tracker tabs or Google sign-in popups, then click Sign in once.';
       reportFailure('signInWithPopup', e, { notify: false });
-      $('#loginmsg').textContent = 'Sign-in failed: ' + e.message;
+      $('#loginmsg').textContent = `${explanation} (Firebase: ${e.code})`;
+    } else if (e.code === 'auth/popup-closed-by-user') {
+      $('#loginmsg').textContent = 'The Google sign-in window was closed before authentication finished. Click Sign in with Google to try again.';
+    } else {
+      reportFailure('signInWithPopup', e, { notify: false });
+      $('#loginmsg').textContent = `Google sign-in failed (${e.code || e.name || 'unknown'}): ${e.message || 'No error message returned.'}`;
     }
+  } finally {
+    signInRequestInFlight = false;
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+    button.textContent = originalLabel;
   }
 });
 $('#account-chip').addEventListener('click', () => {
@@ -1825,27 +2215,53 @@ $('#apply-range').addEventListener('click', async () => {
   await load(); toast('Date range applied.', 'success');
 });
 $('#refresh').addEventListener('click', () => load());
+bindDeleteDeviceControls();
 $('#device').addEventListener('change', async e => {
   sel = e.target.value; store_.set(K.sel, sel); cal = null; notes = null; ctl = sel === 'all' ? ctl : sel;
   await load(true); render(); heartbeat();
 });
 $('#power-mode').addEventListener('change', async e => {
   const id = primary(), d = id ? devices[id] : null, value = e.target.value;
-  if (!d || !['normal', 'saver', 'ultra'].includes(value)) { renderStatusStrip(); return; }
-  e.target.disabled = true;
+  if (!d || !POWER_MODES.includes(value)) { renderStatusStrip(); return; }
+  const selector = e.target, previous = powerModeData(d), expectedRev = Number(previous.rev) || 0;
+  selector.disabled = true;
+  let timeoutHandle = null;
+  const timeout = new Promise((_, reject) => { timeoutHandle = setTimeout(() => reject(new Error('Power-mode save timed out after 10 seconds.')), 10000); });
   try {
-    const metadata = { powerMode: value, powerModeChangedBy: 'dashboard', powerModeChangedAt: Date.now() };
-    await updateDoc(doc(db, 'devices', id), metadata);
-    Object.assign(devices[id], metadata);
+    const saved = await Promise.race([runTransaction(db, async tx => {
+      const ref = doc(db, 'devices', id), snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error('Device was deleted while saving power mode.');
+      const currentRaw = snap.data().powerMode;
+      const current = currentRaw && typeof currentRaw === 'object' ? currentRaw : { mode: currentRaw || 'normal', rev: 0 };
+      const currentRev = Number(current.rev) || 0;
+      if (currentRev !== expectedRev) {
+        const conflict = new Error(`Changed elsewhere — now ${powerModeLabel(current.mode)} (revision ${currentRev}).`);
+        conflict.code = 'power-mode-conflict'; throw conflict;
+      }
+      const next = { mode: value, rev: currentRev + 1, by: `web:${user.email || user.uid}`, at: Date.now() };
+      tx.update(ref, { powerMode: next });
+      return next;
+    }), timeout]);
+    devices[id] = { ...devices[id], powerMode: saved };
     renderStatusStrip(); refreshCadenceCards(); healthDotUpdate();
-    toast(`${powerModeLabel(value)} selected. The phone applies it when it receives the policy update.`, 'success');
-    try { await api('command', { deviceId: id, type: 'sync_now', params: {} }); }
-    catch (error) { reportFailure('powerModeRemoteSync', error, { notify: false }); toast('Saved to Firestore; the phone will apply it on its next sync.'); }
+    toast(`Power mode saved at ${new Date(saved.at).toLocaleTimeString()}. Waking phone…`, 'success');
+    try {
+      const command = await api('command', { deviceId: id, type: 'sync_now', params: { powerModeRev: saved.rev } });
+      toast(`Power mode saved; FCM wake ${command.pushed ? 'delivered to the messaging service' : 'queued for next sync'}. Phone application is confirmed when its device revision catches up.`, command.pushed ? 'success' : 'info');
+    } catch (wakeError) {
+      reportFailure('powerModeRemoteSync', wakeError, { notify: false });
+      toast(`Power mode saved, but the phone wake failed: ${wakeError.message}. It will retry on the next sync.`, 'error');
+    }
   } catch (error) {
     reportFailure('changePowerMode', error, { notify: false });
-    toast('Could not change power mode: ' + error.message, 'error');
-    renderStatusStrip();
-  } finally { e.target.disabled = false; renderStatusStrip(); }
+    try {
+      const latest = await getDoc(doc(db, 'devices', id));
+      if (latest.exists()) devices[id] = { ...devices[id], ...latest.data() };
+    } catch (readError) { reportFailure('powerModeReconcileRead', readError, { notify: false }); }
+    if (error.code === 'power-mode-conflict') toast(error.message, 'warning');
+    else toast('Could not confirm power-mode save: ' + error.message + '. The latest server revision has been reloaded.', 'error');
+    renderStatusStrip(); refreshCadenceCards();
+  } finally { clearTimeout(timeoutHandle); selector.disabled = false; renderStatusStrip(); }
 });
 $('#auto').checked = store_.get(K.auto) !== '0';
 $('#auto').addEventListener('change', () => { store_.set(K.auto, $('#auto').checked ? '1' : '0'); heartbeat(); });
@@ -1877,4 +2293,37 @@ if (window.Chart) {
   Chart.defaults.color = css.getPropertyValue('--mute').trim();
   Chart.defaults.borderColor = css.getPropertyValue('--line').trim();
 }
+
+/* Final outer boundary for every dashboard view. Data-loading/listener failures render a named error state. */
+function guardViewFailure(name, title, viewFn) {
+  return function guardedView(...args) {
+    const showFailure = error => {
+      reportFailure(name, error, { notify: false });
+      const message = error && error.message ? error.message : String(error || 'Unknown failure');
+      setView(empty('Could not load ' + title + ': ' + message));
+    };
+    try {
+      const result = viewFn.apply(this, args);
+      if (result && typeof result.then === 'function') return result.catch(error => { showFailure(error); return undefined; });
+      return result;
+    } catch (error) { showFailure(error); return undefined; }
+  };
+}
+function installViewFailureGuards() {
+  appsView = guardViewFailure('appsView', 'Apps', appsView);
+  screenView = guardViewFailure('screenView', 'Screen time', screenView);
+  calView = guardViewFailure('calView', 'Calendar', calView);
+  notesView = guardViewFailure('notesView', 'Notifications', notesView);
+  insightsView = guardViewFailure('insightsView', 'Insights', insightsView);
+  overview = guardViewFailure('overview', 'Overview', overview);
+  deviceView = guardViewFailure('deviceView', 'Device details', deviceView);
+  photosView = guardViewFailure('photosView', 'Photos', photosView);
+  remoteView = guardViewFailure('remoteView', 'Remote control', remoteView);
+  phonesView = guardViewFailure('phonesView', 'Phones', phonesView);
+  locationView = guardViewFailure('locationView', 'Location', locationView);
+  activityView = guardViewFailure('activityView', 'Activity', activityView);
+  settingsView = guardViewFailure('settingsView', 'Settings', settingsView);
+}
+
+installViewFailureGuards();
 startFirebase();

@@ -54,6 +54,7 @@
     </div>
   </div>
   <div id="status-strip" class="status-strip" aria-live="polite"><span class="status-dot"></span><span>No phone selected</span></div>
+  <div id="live-status-banner" class="live-status-banner" aria-live="polite" hidden></div>
   <p id="power-mode-meta" class="power-mode-meta" aria-live="polite"></p>
   <nav id="tabs">
     <button data-t="overview" class="on">Overview</button>
@@ -62,6 +63,7 @@
     <button data-t="device">Device</button>
     <button data-t="calendar">Calendar</button>
     <button data-t="notifications">Notifications</button>
+    <button data-t="watchlist">Watchlist</button>
     <button data-t="insights">Insights</button>
     <button data-t="remote">Remote control</button>
     <button data-t="location">Location</button>
@@ -103,6 +105,16 @@
   <div class="row"><button id="logout-cancel">Cancel</button><button id="logout-confirm" class="danger">Log out</button></div>
 </dialog>
 
+
+<dialog id="delete-device-dialog" class="confirm-dialog">
+  <h2>Delete device data?</h2>
+  <p id="delete-device-warning" class="hint"></p>
+  <p class="warn">This permanently deletes every listed device subcollection and then the device document. This cannot be undone. A phone that later reconnects may register again.</p>
+  <label for="delete-device-name">Type the device name exactly to confirm</label>
+  <input id="delete-device-name" type="text" autocomplete="off">
+  <p id="delete-device-msg" class="msg" role="status"></p>
+  <div class="row"><button id="delete-device-cancel">Cancel</button><button id="delete-device-confirm" class="danger">Delete all device data</button></div>
+</dialog>
 <dialog id="pairpin-dialog">
   <h2>Pair with PIN</h2>
   <p class="hint">On the phone, open “Grant temporary access (QR / PIN)” and enter the four-digit PIN shown there. The code expires after three minutes and can be used once.</p>
