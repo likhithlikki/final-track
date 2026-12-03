@@ -1,7 +1,7 @@
 import { FIREBASE_CONFIG, BACKEND_URL, SCHEMA } from './config.js';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import { getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signOut } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
-import { getFirestore, collection, doc, query, where, orderBy, limit, onSnapshot, getDocs, getDoc, updateDoc, setDoc, deleteField, deleteDoc, Timestamp, runTransaction, writeBatch } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+import { getFirestore, collection, doc, query, where, orderBy, limit, onSnapshot, getDocs, getDoc, updateDoc, setDoc, deleteField, deleteDoc, Timestamp, runTransaction, writeBatch, startAfter } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
 const $ = s => document.querySelector(s);
 const K = { sel: 'at_sel', auto: 'at_auto', seen: 'at_notif_seen', theme: 'at_theme' };
@@ -20,7 +20,7 @@ let cal = null, days = 7, tab = 'overview', charts = [], customStart = '', custo
 let ownerSettings = {}, settingsReady = false, scriptTimeZone = 'UTC', ownerTimeZone = '', settingsRules = [];
 let exportSerial = 0, exportTables = new Map(), nGroupByApp = false, nPinWatch = true;
 let calCat = 'All', calQ = '', calLimit = 150;
-let notes = null, notesAt = 0, nMode = 'day', nDate = '', nApp = '', nSort = 'time_desc', nQ = '', nLimit = 200;
+let notes = null, notesAt = 0, nMode = 'day', nDate = '', nApp = '', nConversation = '', nSort = 'time_desc', nQ = '', nLimit = 200;
 let devRange = '24h', devBucket = 'auto';
 let atRes = 'hour', atRange = '24h', atApp = '';
 let ctl = '';                 // device the Remote tab controls
@@ -485,9 +485,11 @@ function notesView() {
     '<button id="nnext" title="Next day">›</button><button id="ntoday">Today</button>' +
     sel('nsort', [['time_desc', 'Sort: newest first'], ['time_asc', 'Sort: oldest first'], ['date', 'Sort: date, then time'],
       ['app', 'Sort: app name A–Z'], ['appcount', 'Sort: busiest app first']], nSort) +
-    '<select id="napp"></select></div>' +
+    '<select id="napp" aria-label="Filter by app"></select>' +
+    sel('nconversation', [['', 'All people / groups']], nConversation) + '</div>' +
     `<input id="nsearch" type="search" placeholder="Search app, title or text" value="${esc(nQ)}">` +
     `<label class="sw group-toggle"><input type="checkbox" id="ngroup" ${nGroupByApp ? 'checked' : ''}><span class="knob"></span><span>Group by app</span></label>` +
+    '<p class="hint">Choose an app, then use the Person / group filter to show only notifications from one observed sender or conversation. Group by app changes visual grouping only.</p>' +
     `<label class="sw group-toggle"><input type="checkbox" id="npinwatch" ${nPinWatch ? 'checked' : ''}><span class="knob"></span><span>Pin watched matches at top</span></label>` +
     '<div class="subtabs" id="nchips"></div>') + '<div id="nlist"></div>');
   const redraw = () => { nLimit = 200; drawNotes(); };
@@ -497,11 +499,12 @@ function notesView() {
   $('#nnext').onclick = () => { if (nDate < today()) nDate = shiftDay(nDate, 1); nMode = 'day'; $('#nmode').value = 'day'; $('#ndate').value = nDate; redraw(); };
   $('#ntoday').onclick = () => { nDate = today(); nMode = 'day'; $('#nmode').value = 'day'; $('#ndate').value = nDate; redraw(); };
   $('#nsort').onchange = e => { nSort = e.target.value; redraw(); };
-  $('#napp').onchange = e => { nApp = e.target.value; redraw(); };
+  $('#napp').onchange = e => { nApp = e.target.value; nConversation = ''; redraw(); };
+  $('#nconversation').onchange = e => { nConversation = e.target.value; redraw(); };
   $('#nsearch').oninput = e => { nQ = e.target.value; redraw(); };
   $('#ngroup').onchange = e => { nGroupByApp = e.target.checked; redraw(); };
   $('#npinwatch').onchange = e => { nPinWatch = e.target.checked; redraw(); };
-  $('#nchips').onclick = e => { const b = e.target.closest('button'); if (b) { nApp = b.dataset.a; redraw(); } };
+  $('#nchips').onclick = e => { const b = e.target.closest('button'); if (b) { nApp = b.dataset.a; nConversation = ''; redraw(); } };
   $('#nlist').onclick = e => { if (e.target.id === 'nmore') { nLimit += 200; drawNotes(); } };
   drawNotes();
   if (Date.now() - notesAt > 30000) loadNotes().then(() => { if (tab === 'notifications' && $('#nlist')) drawNotes(); });
@@ -518,9 +521,30 @@ function drawNotes() {
   $('#nchips').innerHTML = `<button data-a=""${nApp === '' ? ' class="on"' : ''}>All <span class="badge">${inScope.length}</span></button>` +
     apps.slice(0, 12).map(a => `<button data-a="${esc(a)}"${a === nApp ? ' class="on"' : ''}>${esc(a)} <span class="badge">${counts[a]}</span></button>`).join('');
 
+  const appRows = inScope.filter(r => !nApp || (r.appName || r.package) === nApp);
+  const personBuckets = new Map();
+  appRows.forEach(r => {
+    const key = String(r.conversationKey || '').trim();
+    if (!key) return;
+    const appName = r.appName || r.package || 'App';
+    const prefix = String(r.package || '') + '|';
+    const identity = key.startsWith(prefix) ? key.slice(prefix.length) : key;
+    const person = String(r.conversationTitle || '').trim() || identity || String(r.title || '').trim() || 'Conversation';
+    const shown = nApp ? person : `${appName} · ${person}`;
+    const current = personBuckets.get(key) || { label: shown, count: 0 };
+    current.count++;
+    personBuckets.set(key, current);
+  });
+  if (nConversation && !personBuckets.has(nConversation)) nConversation = '';
+  const conversationSelect = $('#nconversation');
+  if (conversationSelect) {
+    conversationSelect.innerHTML = '<option value="">All people / groups (' + appRows.length + ')</option>' +
+      [...personBuckets.entries()].sort((a, b) => b[1].count - a[1].count || a[1].label.localeCompare(b[1].label))
+        .map(([key, row]) => `<option value="${esc(key)}"${key === nConversation ? ' selected' : ''}>${esc(row.label)} (${row.count})</option>`).join('');
+  }
   const q = nQ.trim().toLowerCase();
-  const list = inScope.filter(r => (!nApp || (r.appName || r.package) === nApp) &&
-    (!q || (String(r.appName || r.package) + ' ' + String(r.title) + ' ' + String(r.text)).toLowerCase().includes(q)));
+  const list = appRows.filter(r => (!nConversation || String(r.conversationKey || '') === nConversation) &&
+    (!q || (String(r.appName || r.package) + ' ' + String(r.conversationTitle || '') + ' ' + String(r.title) + ' ' + String(r.text)).toLowerCase().includes(q)));
   const tsv = r => n(r.timestamp), app = r => r.appName || r.package;
   list.sort((a, b) => (nPinWatch ? Number((b.watchMatchCount || (b.watchRuleIds || []).length) > 0) - Number((a.watchMatchCount || (a.watchRuleIds || []).length) > 0) : 0) || ({
     time_desc: (a, b) => tsv(b) - tsv(a),
@@ -529,7 +553,7 @@ function drawNotes() {
     app: (a, b) => app(a).localeCompare(app(b)) || tsv(b) - tsv(a),
     appcount: (a, b) => counts[app(b)] - counts[app(a)] || app(a).localeCompare(app(b)) || tsv(b) - tsv(a)
   }[nSort])(a, b));
-  if (!list.length) { $('#nlist').innerHTML = empty('No notifications captured yet — turn on notification capture and Notification access in the phone app’s Settings.'); return; }
+  if (!list.length) { $('#nlist').innerHTML = empty(appRows.length || inScope.length ? 'No notifications match the selected app, person/group or search filter.' : 'No notifications captured yet — turn on notification capture and Notification access in the phone app’s Settings.'); return; }
   const mark = value => { const raw = String(value || ''); if (!q) return esc(raw); const safe = esc(raw), needle = esc(q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); return safe.replace(new RegExp('(' + needle + ')', 'ig'), '<mark>$1</mark>'); };
   const visibleList = list.slice(0, nLimit);
   const exportHeaders = [];
@@ -845,11 +869,29 @@ function newRelayId() {
   if (globalThis.crypto?.randomUUID) return crypto.randomUUID().replace(/-/g, '');
   return 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'.replace(/[x]/g, () => Math.floor(Math.random() * 16).toString(16));
 }
+function isPhotoCompositeIndexFailure(error) {
+  const code = String(error && error.code || ''), message = String(error && error.message || error || '');
+  const hasCreateIndexUrl = message.includes('https://console.firebase.google.com/') &&
+    /firestore\/indexes/i.test(message) && /create_composite=/i.test(message);
+  return /failed-precondition/i.test(code + ' ' + message) && hasCreateIndexUrl;
+}
+function photoIndexAdminMessage() {
+  return 'This feature needs a one-time Firestore index. An administrator needs to click the link in the browser console (F12) to create it, then reload.';
+}
 function photoFailureHint(error) {
-  const code = String(error && error.code || '');
-  if (code.includes('failed-precondition')) return 'Firestore needs the photo index (batchId + expiresAt). Deploy firebase/firestore.indexes.json or open the create-index link shown in the browser console.';
+  const code = String(error && error.code || ''), message = String(error && error.message || error || '');
+  if (isPhotoCompositeIndexFailure(error)) return photoIndexAdminMessage();
   if (code.includes('permission-denied')) return 'Firestore denied this photo read. Deploy the latest firestore.rules and confirm this signed-in account is the registered owner or is explicitly shared on this device.';
   return '';
+}
+function showPhotoListenerError(label, error) {
+  if (isPhotoCompositeIndexFailure(error)) {
+    // Keep the complete URL/error available to administrators in DevTools; do not dump it into a user toast.
+    console.error('[ActivityTracker Photos] Firestore composite-index creation URL and raw listener error:', error);
+    toast(photoIndexAdminMessage(), 'error');
+    return;
+  }
+  toast(label + ': ' + (error && error.message || error) + (photoFailureHint(error) ? ' — ' + photoFailureHint(error) : ''), 'error');
 }
 function photoStatusWarning(d) {
   if (!d) return '';
@@ -880,6 +922,7 @@ function rememberPhotoPath(deviceId, collectionName, docId) {
 function renderPhotoItems() {
   const host = $('#photos-grid');
   if (!host) return;
+  const previousScrollLeft = host.scrollLeft;
   const rows = [...photoItems.values()].sort((a, b) => Number(b.dateAddedSec || 0) - Number(a.dateAddedSec || 0) || Number(b.assetId || 0) - Number(a.assetId || 0));
   if (rows.length) {
     const oldest = rows[rows.length - 1];
@@ -890,8 +933,9 @@ function renderPhotoItems() {
     }).join('');
     host.querySelectorAll('img').forEach((im, i) => im.addEventListener('error', () => reportFailure('photoPreviewDecode', new Error(`Preview ${i + 1} could not be displayed; the phone sent unreadable image data.`)), { once: true }));
   } else {
-    host.innerHTML = '<p class="empty">No photos have arrived yet. Check that Photos is enabled on the phone and gallery permission is granted.</p>';
+    host.innerHTML = '<p class="empty photo-strip-empty">No photos have arrived yet. Check that Photos is enabled on the phone and gallery permission is granted.</p>';
   }
+  host.scrollLeft = previousScrollLeft;
   const next = $('#photos-next'); if (next) next.disabled = !rows.length || photoBusy;
 }
 async function cleanupFullPhoto() {
@@ -948,8 +992,11 @@ function onPhotoSnapshotWithAuthRetry(reference, next, onFinalError, label) {
       }
       if (!stopped) {
         const detail = `${label}: Firestore listener failed at ${path}: ${error?.code || 'unknown'} — ${error?.message || error}. Token refresh ${retried ? 'was attempted once' : 'was not needed'}.`;
-        reportFailure(label + ':' + path, new Error(detail), { notify: false });
-        if (typeof onFinalError === 'function') onFinalError(new Error(detail));
+        const finalError = new Error(detail);
+        finalError.code = String(error?.code || '');
+        finalError.originalError = error;
+        reportFailure(label + ':' + path, finalError, { notify: false });
+        if (typeof onFinalError === 'function') onFinalError(finalError);
       }
     });
   };
@@ -970,7 +1017,7 @@ function watchPhotoBatch(deviceId, batchId) {
       }
     });
     renderPhotoItems();
-  }, error => toast('Photo preview listener stopped: ' + error.message + (photoFailureHint(error) ? ' — ' + photoFailureHint(error) : ''), 'error'), 'watchPhotoBatch:' + deviceId);
+  }, error => showPhotoListenerError('Photo preview listener stopped', error), 'watchPhotoBatch:' + deviceId);
   photoBatchUnsubs.push(stop);
 }
 async function loadPhotoPage() {
@@ -1010,7 +1057,7 @@ async function openFullPhoto(assetId) {
     if (p.mimeType === 'image/jpeg' && p.imageBase64 && Number(p.expiresAt?.toMillis?.() || 0) > Date.now() && img) {
       img.src = `data:image/jpeg;base64,${p.imageBase64}`; fullShown = true;
     }
-  }, error => toast('Full-image listener stopped: ' + error.message + (photoFailureHint(error) ? ' — ' + photoFailureHint(error) : ''), 'error'), 'openFullPhoto:' + id);
+  }, error => showPhotoListenerError('Full-image listener stopped', error), 'openFullPhoto:' + id);
   const result = await sendCmd('photos_full', { fullId, assetId: String(assetId) }, 'Open photo');
   if (!result || result.status !== 'done') { toast(result?.result || 'The phone could not send this photo.', 'error'); return; }
   const deadline = Date.now() + 10000;
@@ -1027,7 +1074,7 @@ function photosView() {
     photoStatusWarning(d) +
     '<p class="warn">Temporary relay only: the app does not save these images to permanent storage. Once shown, however, the browser or operating system could be used to save or screenshot a displayed photo; this app cannot prevent that.</p>' +
     '<p id="cstatus" class="statline"></p><div class="actions"><button id="photos-load" class="primary"' + (frozen ? ' disabled' : '') + '>Load photos</button><button id="photos-next"' + (frozen || !photoCursor ? ' disabled' : '') + '>Load next 10</button><button id="photos-clear">Clear previews</button></div>') +
-    panel('<h3>Recent photos</h3><div id="photos-grid" class="photo-grid"></div>') +
+    panel('<h3>Recent photos</h3><div id="photos-grid" class="photo-strip" role="region" aria-label="Recent photo previews" tabindex="0"></div>') +
     panel('<h3>Command log</h3><div id="audit"></div>') +
     '<div id="photos-full" class="photo-viewer" hidden><div class="photo-viewer-head"><b>Temporary full image</b><button id="photos-full-close" aria-label="Close photo">Close</button></div><img id="photos-full-image" alt="Temporary phone photo"></div>');
   $('#photos-device').onchange = async e => {
@@ -1647,9 +1694,8 @@ function cadenceEstimate(liveSeconds, idleMinutes, backgroundMinutes) {
   const liveDay = Math.ceil((86400 / liveSeconds) * 2);
   const idleDay = Math.ceil((1440 / idleMinutes) * 2);
   const fallbackDay = Math.ceil((1440 / backgroundMinutes) * 2);
-  const watchCandidateBudget = 300; // 300 candidate documents, refreshed no more than once per day.
-  const liveStatusBudget = 10;       // Conservative allowance for on-change state transitions.
-  const auxiliary = watchCandidateBudget + liveStatusBudget; // E-mails are not Firestore writes.
+  const liveStatusBudget = 10; // Conservative allowance for on-change state transitions.
+  const auxiliary = liveStatusBudget; // Candidate writes scale with notifications and are called out separately below.
   return { liveDay, idleDay, fallbackDay, auxiliary, total: Math.max(liveDay, idleDay) + fallbackDay + auxiliary };
 }
 function cadenceEstimateHtml(live, idle, background) {
@@ -1658,7 +1704,7 @@ function cadenceEstimateHtml(live, idle, background) {
   const warning = state === 'bad' ? '<strong class="cadence-warning bad">High write estimate — this approaches or exceeds the 20,000 writes/day free-tier allowance.</strong>' :
     state === 'warn' ? '<strong class="cadence-warning warn">Elevated write estimate — monitor daily Firestore usage.</strong>' :
     '<span class="cadence-ok">Below the warning threshold for the 20,000 writes/day free-tier allowance.</span>';
-  return `<div class="cadence-estimate-main"><b>Estimated core Firestore writes per day: ${e.total.toLocaleString()}</b><span>Live all day: ${e.liveDay.toLocaleString()} · Idle all day: ${e.idleDay.toLocaleString()} · Background fallback: ${e.fallbackDay.toLocaleString()} · Watchlist/live-status allowance: ${e.auxiliary.toLocaleString()}</span></div>${warning}<small>Conservative upper bound: assumes up to two core writes per active telemetry batch and the faster of Live/Idle for 24 hours, plus fallback batches, 300 throttled candidate writes and 10 live-status transitions. Watch-alert e-mails are not Firestore writes. Per-notification history, changed app-usage rows and location batches can add writes; actual use is usually lower when signals do not change. Faster intervals can use more battery.</small>`;
+  return `<div class="cadence-estimate-main"><b>Estimated core Firestore writes per day: ${e.total.toLocaleString()}</b><span>Live all day: ${e.liveDay.toLocaleString()} · Idle all day: ${e.idleDay.toLocaleString()} · Background fallback: ${e.fallbackDay.toLocaleString()} · Live-status allowance: ${e.auxiliary.toLocaleString()}</span></div>${warning}<small>Conservative upper bound: assumes up to two core writes per active telemetry batch and the faster of Live/Idle for 24 hours, plus fallback batches and 10 live-status transitions. Watchlist candidate counters now add approximately one Firestore write for each captured notification; this variable notification-driven write volume is not included in the fixed cadence estimate. Notification-history writes, changed app-usage rows and location batches also add writes. Watch-alert e-mails are not Firestore writes; monitor actual daily usage against the 20,000 writes/day free-tier allowance. Faster intervals can use more battery.</small>`;
 }
 function updateCadenceEstimateFromInputs(changedId) {
   const id = changedId.replace(/^freq-(live|idle|bg)-/, '');
@@ -1894,7 +1940,7 @@ function startDevices() {
 async function watchlistView() {
   const id = primary();
   if (!id || !devices[id]) return setView(noPhones());
-  setView(panel('<h3>Notification watchlist</h3><p class="hint">Conversation candidates are discovered from notification metadata. Matching runs on the phone from its locally cached rules. Notification previews are never included in e-mail unless both notification text collection and the rule’s Include preview switch are enabled.</p><p class="loading">Loading watch rules and candidates…</p>'));
+  setView(panel('<h3>Notification watchlist</h3><p class="hint">Conversation candidates are discovered from notification metadata. Matching runs on the phone from its locally cached rules. Conversation text is stored only for an explicitly watched person/group when that rule’s Include preview toggle is ON, the phone notification-text switch is ON, and the master Notifications switch is ON.</p><p class="loading">Loading watch rules and candidates…</p>'));
   try {
     const base = collection(db, 'devices', id, 'watchRules');
     const [rulesSnap, candidatesSnap, notificationSnap] = await Promise.all([
@@ -1912,43 +1958,178 @@ async function watchlistView() {
         if (!lastMatchByRule.has(ruleId)) lastMatchByRule.set(ruleId, at);
       });
     });
-    const ruleKey = (pkg, key) => rules.find(r => r.packageName === pkg && (r.allApp || r.conversationKey === key));
+    const identityPart = (pkg, key) => {
+      const value = String(key || '').trim(), prefix = String(pkg || '').trim() + '|';
+      return (value.startsWith(prefix) ? value.slice(prefix.length) : value).trim().toLowerCase().replace(/\s+/g, ' ');
+    };
+    const sameConversation = (pkg, a, b) => identityPart(pkg, a) !== '' && identityPart(pkg, a) === identityPart(pkg, b);
+    const ruleKey = (pkg, key) => rules.find(r => r.packageName === pkg && (r.allApp || sameConversation(pkg, r.conversationKey, key)));
     const installed = Array.isArray(devices[id].installedApps) ? devices[id].installedApps : [];
     const appMap = new Map();
     installed.forEach(a => { if (a && a.package) appMap.set(a.package, a.name || a.package); });
     candidates.forEach(c => appMap.set(c.packageName, c.appLabel || appMap.get(c.packageName) || c.packageName));
     const notificationApps = new Set(candidates.map(c => c.packageName));
     const appOptions = [...appMap.entries()].sort((a,b) => Number(notificationApps.has(b[0])) - Number(notificationApps.has(a[0])) || a[1].localeCompare(b[1])).map(([pkg,label]) => `<option value="${esc(pkg)}">${esc(label)}${notificationApps.has(pkg) ? ' · notifications seen' : ''}</option>`).join('');
+    const ruleRows = rows => rows.map(r => {
+      const canFavorite = r.createdByUid ? r.createdByUid === user?.uid : registeredOwner;
+      const target = r.allApp ? 'All conversations' : (r.displayName || r.conversationKey || 'Conversation');
+      const openButton = r.allApp
+        ? '<button type="button" class="link-button" disabled title="Choose a person-specific rule to view a conversation">All conversations</button>'
+        : `<button type="button" class="link-button" data-watch-open="${esc(r.id)}">${esc(target)}</button>`;
+      return `<tr class="watch-rule-row${r.allApp ? ' app-wide' : ''}" data-watch-row="${esc(r.id)}">
+        <td>${esc(r.appLabel || r.packageName)}</td>
+        <td>${openButton}</td>
+        <td><button type="button" class="watch-favorite-toggle${r.favorite ? ' is-favorite' : ''}" data-watch-favorite="${esc(r.id)}" ${canFavorite ? '' : 'disabled'} aria-label="${r.favorite ? 'Remove from favorites' : 'Add to favorites'}" title="${canFavorite ? (r.favorite ? 'Remove from Favorites' : 'Add to Favorites') : 'Only the rule creator can favorite this rule'}">${r.favorite ? '★' : '☆'}</button></td>
+        <td><span class="watch-highlight-badge">★ Highlight</span></td>
+        <td><label><input type="checkbox" data-watch-field="emailEnabled" data-watch-id="${esc(r.id)}" ${r.emailEnabled ? 'checked' : ''}> E-mail me</label></td>
+        <td><label><input type="checkbox" data-watch-field="includeText" data-watch-id="${esc(r.id)}" ${r.includeText ? 'checked' : ''}> Include preview</label></td>
+        <td><label><input type="checkbox" data-watch-field="muted" data-watch-id="${esc(r.id)}" ${r.muted ? 'checked' : ''}> Muted</label></td>
+        <td>${lastMatchByRule.has(r.id) ? esc(ago(lastMatchByRule.get(r.id))) : 'Never'}</td>
+        <td><button data-watch-delete="${esc(r.id)}" class="danger">Remove</button></td>
+      </tr>`;
+    }).join('');
+
+    async function showConversation(rule) {
+      if (!rule || rule.allApp) { toast('Choose a person-specific Watchlist rule to open a conversation.'); return; }
+      const identity = identityPart(rule.packageName, rule.conversationKey);
+      if (!identity) { toast('This rule has no specific conversation identity.'); return; }
+      const conversationKey = `${rule.packageName}|${identity}`;
+      const messages = [], seen = new Set();
+      let cursor = null, busy = false, hasMore = true;
+      const appName = rule.appLabel || rule.packageName || 'App';
+      const appMonogram = (() => {
+        const known = { 'com.whatsapp': 'WA', 'com.instagram.android': 'IG', 'org.telegram.messenger': 'TG', 'com.facebook.orca': 'M', 'com.google.android.apps.messaging': 'SMS', 'com.discord': 'DC' };
+        return known[rule.packageName] || String(appName).trim().split(/\s+/).slice(0, 2).map(x => x[0] || '').join('').toUpperCase() || 'APP';
+      })();
+      setView(panel(`<div class="conversation-head"><button id="watch-conversation-back" type="button">← Back to Watchlist</button><div><h3>Conversation · ${esc(rule.displayName || identity)}</h3><p class="hint">${esc(appName)}</p></div></div>
+        <p class="conversation-disclosure">Shows notification previews, not a complete message log. Some messages never generate a preview, some apps collapse several messages into one notification, and read-but-not-notified messages are not shown.</p>
+        ${rule.includeText === true ? '' : '<p class="hint">Preview capture is currently off for this rule. Enable “Include preview” in the Watchlist row to store future previews here. Previously captured entries remain visible.</p>'}
+        <div id="watch-conversation-messages" class="watch-conversation-messages"><p class="loading">Loading stored notification previews…</p></div>
+        <button id="watch-conversation-more" class="more" type="button" hidden>Load next 200</button>`));
+      $('#watch-conversation-back').onclick = () => watchlistView();
+      const draw = () => {
+        const sorted = messages.slice().sort((a, b) => a.timestamp - b.timestamp || a.sequence - b.sequence);
+        let html = '', lastDay = '';
+        sorted.forEach(m => {
+          const date = new Date(m.timestamp);
+          const day = Number.isNaN(date.getTime()) ? 'Unknown date' : date.toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+          if (day !== lastDay) { html += `<div class="conversation-day-divider"><span>${esc(day)}</span></div>`; lastDay = day; }
+          const time = Number.isNaN(date.getTime()) ? '—' : date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+          const direction = ['incoming', 'outgoing'].includes(m.direction) ? m.direction : 'unknown';
+          const directionLabel = direction === 'unknown' ? 'Direction unknown' : direction === 'outgoing' ? 'Outgoing' : 'Incoming';
+          html += `<article class="watch-message-row ${direction}">
+            <span class="conversation-app-icon" title="${esc(appName)}">${esc(appMonogram)}</span>
+            <div class="watch-message-content"><div class="watch-message-meta"><strong>${esc(m.sender || directionLabel)}</strong><span>${esc(time)}</span></div>
+              <div class="watch-message-bubble">${esc(m.text)}${m.fullTextAvailable ? '' : '<span class="preview-only">(preview only)</span>'}</div>
+              ${m.groupedCount > 1 ? `<small class="watch-message-group-count">Grouped notification · ${n(m.groupedCount)} messages</small>` : ''}
+            </div>
+          </article>`;
+        });
+        $('#watch-conversation-messages').innerHTML = html || '<p class="empty">No stored notification previews for this person yet. New matching notifications will appear here.</p>';
+      };
+      const loadNext = async () => {
+        if (busy || !hasMore) return;
+        busy = true;
+        const button = $('#watch-conversation-more');
+        if (button) { button.disabled = true; button.textContent = 'Loading…'; }
+        try {
+          const constraints = [where('conversationKey', '==', conversationKey), orderBy('timestamp', 'asc'), limit(200)];
+          if (cursor) constraints.push(startAfter(cursor));
+          const snapshot = await getDocs(query(collection(db, 'devices', id, 'notifications'), ...constraints));
+          if (tab !== 'watchlist' || !$('#watch-conversation-messages')) return;
+          if (snapshot.docs.length) cursor = snapshot.docs[snapshot.docs.length - 1];
+          hasMore = snapshot.docs.length === 200;
+          snapshot.docs.forEach(d => {
+            const row = d.data();
+            const items = Array.isArray(row.conversationMessages) ? row.conversationMessages : [];
+            if (items.length) {
+              items.forEach((item, index) => {
+                const messageId = d.id + ':' + index;
+                if (seen.has(messageId)) return;
+                seen.add(messageId);
+                messages.push({
+                  text: String(item.text || ''), sender: String(item.sender || ''),
+                  timestamp: Number(item.timestamp || row.timestamp || 0), direction: String(item.direction || 'unknown'),
+                  fullTextAvailable: item.fullTextAvailable === true, groupedCount: Number(item.groupedCount || 1),
+                  sequence: messages.length
+                });
+              });
+            } else if (rule.includeText === true && (Array.isArray(row.watchRuleIds) ? row.watchRuleIds : []).includes(rule.id) && String(row.text || '').trim()) {
+              // Older records already stored under this exact rule remain available as preview-only bubbles.
+              const messageId = d.id + ':legacy-preview';
+              if (!seen.has(messageId)) {
+                seen.add(messageId);
+                messages.push({ text: String(row.text), sender: String(row.conversationTitle || ''), timestamp: Number(row.timestamp || 0),
+                  direction: 'unknown', fullTextAvailable: false, groupedCount: 1, sequence: messages.length });
+              }
+            }
+          });
+          draw();
+          if (button) { button.hidden = !hasMore; button.disabled = false; button.textContent = 'Load next 200'; }
+        } catch (error) {
+          reportFailure('watchConversation:' + id, error);
+          toast('Could not load this conversation: ' + error.message, 'error');
+          if (button) { button.disabled = false; button.textContent = 'Retry loading'; button.hidden = false; }
+        } finally { busy = false; }
+      };
+      $('#watch-conversation-more').onclick = loadNext;
+      await loadNext();
+    }
+
     const drawCandidates = () => {
-      const pkg = $('#watch-app-filter')?.value || '', q = ($('#watch-search')?.value || '').trim().toLowerCase();
+      const pkg = $('#watch-app-filter')?.value || '';
       const recent = $('#watch-recent')?.checked !== false, minAt = Date.now() - 30 * 864e5;
-      const visible = candidates.filter(c => (!pkg || c.packageName === pkg) && (!recent || Number(c.lastSeen || 0) >= minAt) &&
-        (!q || `${c.appLabel} ${c.packageName} ${c.displayName} ${c.conversationKey}`.toLowerCase().includes(q)));
+      const visible = candidates.filter(c => (!pkg || c.packageName === pkg) && (!recent || Number(c.lastSeen || 0) >= minAt));
       $('#watch-candidate-body').innerHTML = visible.map(c => {
         const existing = ruleKey(c.packageName, c.conversationKey);
         return `<tr><td>${esc(c.appLabel || c.packageName)}</td><td>${esc(c.displayName || 'Conversation')}</td><td>${esc(ago(Number(c.lastSeen) || 0))}</td><td>${n(c.count)}</td><td>${existing ? '<span class="pill">Watched</span>' : `<button data-watch-add="${esc(c.id)}">Watch conversation</button>`} <button data-watch-app="${esc(c.id)}">Watch all from app</button></td></tr>`;
       }).join('') || '<tr><td colspan="5">No candidates match this app/filter. A person or group appears after it sends a notification that the phone receives.</td></tr>';
     };
-    const ruleRows = rules.map(r => `<tr><td>${esc(r.appLabel || r.packageName)}</td><td>${esc(r.allApp ? 'All conversations' : r.displayName || r.conversationKey || 'Conversation')}</td><td><span class="watch-highlight-badge">★ Highlight</span></td><td><label><input type="checkbox" data-watch-field="emailEnabled" data-watch-id="${esc(r.id)}" ${r.emailEnabled ? 'checked' : ''}> E-mail me</label></td><td><label><input type="checkbox" data-watch-field="includeText" data-watch-id="${esc(r.id)}" ${r.includeText ? 'checked' : ''}> Include preview</label></td><td><label><input type="checkbox" data-watch-field="muted" data-watch-id="${esc(r.id)}" ${r.muted ? 'checked' : ''}> Muted</label></td><td>${lastMatchByRule.has(r.id) ? esc(ago(lastMatchByRule.get(r.id))) : 'Never'}</td><td><button data-watch-delete="${esc(r.id)}" class="danger">Remove</button></td></tr>`).join('');
-    setView(panel(`<h3>Notification watchlist · ${esc(devName(id))}</h3><p class="hint">Phone-side matching is local. Each rule highlights matching notifications. E-mail is sent only when both this rule’s E-mail me toggle and the owner’s global Send alert e-mails switch are on. The server deduplicates individual notification events, limits each rule to one e-mail per 2 minutes and caps delivery at 30 e-mails per device per day; bursts are grouped into a digest. Message previews are off by default.</p><h4>Choose an app, then a conversation</h4><div class="formgrid"><label>App<select id="watch-app-filter"><option value="">All installed apps</option>${appOptions}</select></label><label>Search conversations<input id="watch-search" type="search" placeholder="Search chat/person/group"></label><label class="sw"><input id="watch-recent" type="checkbox" checked><span class="knob"></span><span>Recent (30 days)</span></label></div><p class="hint">Notification-capable apps (apps that have generated notifications) appear first; other installed apps are also listed. Apps are taken from the phone's installed-app list. People/groups appear here only after a notification from them reaches the phone; Android does not allow this app to enumerate private chat lists directly.</p><div class="tw"><table><thead><tr><th>App</th><th>Conversation</th><th>Last seen</th><th>Observed batches</th><th>Action</th></tr></thead><tbody id="watch-candidate-body"></tbody></table></div><h4>Active rules</h4><div class="tw"><table><thead><tr><th>App</th><th>Target</th><th>Highlight</th><th>E-mail</th><th>Preview</th><th>Muted</th><th>Last match</th><th></th></tr></thead><tbody>${ruleRows || '<tr><td colspan="6">No watch rules created.</td></tr>'}</tbody></table></div><p class="hint">A preview can contain private message content. Keep Include preview off unless you explicitly need it. Candidate names come from notification metadata; apps may not expose conversation titles.</p>`));
+
+    const favorites = rules.filter(r => r.favorite === true);
+    const table = rows => `<div class="tw"><table><thead><tr><th>App</th><th>Person / group</th><th>Favorite</th><th>Highlight</th><th>E-mail</th><th>Preview</th><th>Muted</th><th>Last match</th><th></th></tr></thead><tbody>${ruleRows(rows) || '<tr><td colspan="9">No rules in this section.</td></tr>'}</tbody></table></div>`;
+    setView(panel(`<h3>Notification watchlist · ${esc(devName(id))}</h3>
+      <p class="hint">Phone-side matching is local. Each rule highlights matching notifications. E-mail is sent only when both this rule’s E-mail me toggle and the owner’s global Send alert e-mails switch are on. The server deduplicates individual notification events, limits each rule to one e-mail per 2 minutes and caps delivery at 30 e-mails per device per day; bursts are grouped into a digest. Message previews are off by default for e-mail.</p>
+      <h4>Favorites</h4>${table(favorites)}<h4>All</h4>${table(rules)}
+      <h4>Choose an app, then a conversation</h4><div class="formgrid"><label>App<select id="watch-app-filter"><option value="">All installed apps</option>${appOptions}</select></label><label class="sw"><input id="watch-recent" type="checkbox" checked><span class="knob"></span><span>Recent (30 days)</span></label></div>
+      <p class="hint">Notification-capable apps (apps that have generated notifications) appear first; other installed apps are also listed. Apps are taken from the phone's installed-app list. People/groups appear here only after a notification from them reaches the phone; Android does not allow this app to enumerate private chat lists directly. Names are selected from observed candidates; there is no free-text name entry.</p>
+      <div class="tw"><table><thead><tr><th>App</th><th>Conversation</th><th>Last seen</th><th>Observed notifications</th><th>Action</th></tr></thead><tbody id="watch-candidate-body"></tbody></table></div>
+      <p class="hint">Conversation opens only for a person/group-specific rule. It shows notification previews, not a complete message log. Message content is stored only when that rule’s Include preview toggle, the phone’s notification-text switch, and the master Notifications switch are all ON. App-wide rules alone never capture conversation content.</p>`));
     drawCandidates();
-    $('#watch-app-filter').onchange = drawCandidates; $('#watch-search').oninput = drawCandidates; $('#watch-recent').onchange = drawCandidates;
+    $('#watch-app-filter').onchange = drawCandidates; $('#watch-recent').onchange = drawCandidates;
     $('#view').onclick = async e => {
       const add = e.target.closest('[data-watch-add],[data-watch-app]');
       const toggle = e.target.closest('[data-watch-field]');
+      const favorite = e.target.closest('[data-watch-favorite]');
+      const open = e.target.closest('[data-watch-open]');
+      const row = !e.target.closest('button,input,label,select,a') ? e.target.closest('[data-watch-row]') : null;
       const del = e.target.closest('[data-watch-delete]');
       try {
-        if (add) {
+        if (open || row) {
+          const ruleId = open?.dataset.watchOpen || row?.dataset.watchRow;
+          const selectedRule = rules.find(r => r.id === ruleId);
+          if (selectedRule) await showConversation(selectedRule);
+        } else if (favorite) {
+          const selectedRule = rules.find(r => r.id === favorite.dataset.watchFavorite);
+          if (!selectedRule) throw new Error('The selected Watchlist rule is no longer available.');
+          const canFavorite = selectedRule.createdByUid ? selectedRule.createdByUid === user?.uid : registeredOwner;
+          if (!canFavorite) throw new Error('Only the rule creator can change this favorite.');
+          await updateDoc(doc(db, 'devices', id, 'watchRules', selectedRule.id), { favorite: selectedRule.favorite !== true });
+          toast(selectedRule.favorite === true ? 'Removed from Favorites.' : 'Added to Favorites.', 'success');
+          await watchlistView();
+        } else if (add) {
           const candidate = candidates.find(c => c.id === (add.dataset.watchAdd || add.dataset.watchApp));
           if (!candidate) throw new Error('The selected candidate is no longer available. Reload the Watchlist tab.');
           const allApp = !!add.dataset.watchApp;
-          const dupe = rules.find(r => r.packageName === candidate.packageName && (allApp ? r.allApp : r.conversationKey === candidate.conversationKey));
+          const dupe = rules.find(r => r.packageName === candidate.packageName && (allApp ? r.allApp : sameConversation(candidate.packageName, r.conversationKey, candidate.conversationKey)));
           if (dupe) { toast('This watch rule already exists.'); return; }
           const ruleRef = doc(collection(db, 'devices', id, 'watchRules'));
           const now = Date.now();
+          if (!user?.uid) throw new Error('Your signed-in account could not be identified. Reload and sign in again.');
           await setDoc(ruleRef, { packageName: candidate.packageName, appLabel: candidate.appLabel || candidate.packageName,
             conversationKey: allApp ? '' : candidate.conversationKey, displayName: allApp ? 'All conversations' : candidate.displayName || 'Conversation',
-            isGroup: !!candidate.isGroup, allApp, emailEnabled: false, includeText: false, muted: false, createdAt: now, updatedAt: now });
+            isGroup: !!candidate.isGroup, allApp, emailEnabled: false, includeText: false, muted: false,
+            favorite: false, createdByUid: user.uid, createdAt: now, updatedAt: now });
           try { await api('command', { deviceId: id, type: 'sync_now', params: { reason: 'watchlist-rule-updated' } }); } catch (wakeError) { reportFailure('watchlistWake:' + id, wakeError, { notify: false }); }
           toast('Watch rule added. Phone rule cache will refresh automatically.', 'success'); await watchlistView();
         } else if (toggle) {
